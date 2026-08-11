@@ -2,7 +2,7 @@ use std::env;
 
 use anyhow::{Context, anyhow};
 
-const DATABASE_URL_DEFAULT: &str = "postgres://abyss:abyss@localhost:5432/abyss";
+const DATABASE_URL_DEFAULT: &str = "postgres://abyss:abyss@127.0.0.1:5432/abyss";
 const ADDRESS_DEFAULT: &str = "0.0.0.0:8080";
 const RATE_LIMIT_PER_MINUTE_DEFAULT: u32 = 120;
 const RATE_LIMIT_PER_MINUTE_MAX: u32 = 100_000;

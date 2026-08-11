@@ -9,9 +9,9 @@ use std::sync::atomic::AtomicU64;
 use abyss_core::{Platform, QUEUE_ARAM, now_ms};
 use abyss_static::Names;
 use abyss_store::{
-    ChampionStat, CrawlStats, IdWinCount, LabeledCount, MatchMeta, MatchParticipant,
-    PlayerChampionStat, PlayerMatch, QueueCatalogEntry, RunePageCount, SkillOrderCount,
-    SpellPairCount, Store, StoreError, StylePairCount,
+    ChampionStatistic, CrawlStatistics, IdListCount, IdWinCount, MatchMeta, MatchParticipant,
+    PairFilter, PlayerChampionStatistic, PlayerMatch, QueueCatalogEntry, RunePageCount,
+    SegmentTotals, SkillOrderCount, SpellPairCount, Store, StoreError, StylePairCount,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -117,16 +117,13 @@ fn router(state: AppState) -> Router {
         .route("/about", get(about))
         .route("/patches", get(patches))
         .route("/queues", get(queues))
-        .route("/stats", get(service_stats))
-        .route("/aram/champions", get(aram_champions))
-        .route("/aram/tier", get(aram_tier))
-        .route("/aram/champions/{champion_id}/build", get(champion_build))
+        .route("/statistics", get(service_statistics))
+        .route("/champions", get(champions_list))
+        .route("/tier", get(tier_list))
+        .route("/champions/{champion_id}/build", get(champion_build))
+        .route("/champions/{champion_id}/matchups", get(champion_matchups))
         .route(
-            "/aram/champions/{champion_id}/matchups",
-            get(champion_matchups),
-        )
-        .route(
-            "/aram/champions/{champion_id}/synergies",
+            "/champions/{champion_id}/synergies",
             get(champion_synergies),
         )
         .route("/players/by-riot-id/{name}/{tag}", get(player_by_riot_id))
@@ -186,13 +183,120 @@ async fn queues(State(state): State<AppState>) -> Result<Json<Vec<QueueCatalogEn
 struct ChampionQuery {
     patch: Option<String>,
     queue: Option<i32>,
+    role: Option<String>,
+    tier: Option<String>,
+    region: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TierQuery {
     patch: Option<String>,
     queue: Option<i32>,
+    role: Option<String>,
+    tier: Option<String>,
+    region: Option<String>,
     games_min: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildQuery {
+    patch: Option<String>,
+    queue: Option<i32>,
+    role: Option<String>,
+    tier: Option<String>,
+}
+
+const TEAM_POSITIONS: [&str; 5] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
+
+// Riot solo-queue tiers, worst first; the "<tier>_plus" buckets take a
+// suffix of this list.
+const TIERS: [&str; 10] = [
+    "IRON",
+    "BRONZE",
+    "SILVER",
+    "GOLD",
+    "PLATINUM",
+    "EMERALD",
+    "DIAMOND",
+    "MASTER",
+    "GRANDMASTER",
+    "CHALLENGER",
+];
+
+fn parse_role(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+
+    let normalized = raw.trim().to_ascii_uppercase();
+
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+
+    if !TEAM_POSITIONS.contains(&normalized.as_str()) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid role {raw:?}; expected one of TOP, JUNGLE, MIDDLE, BOTTOM, UTILITY"
+        )));
+    }
+
+    Ok(Some(normalized))
+}
+
+// An empty result means no tier filter. Accepted values: a tier name, a
+// cumulative bucket such as "emerald_plus", or "unranked" for rows whose
+// player had no solo rank at crawl time.
+fn parse_tier(raw: Option<String>) -> Result<Vec<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+
+    let normalized = raw.trim().to_ascii_uppercase();
+
+    if normalized.is_empty() || normalized == "ALL" {
+        return Ok(Vec::new());
+    }
+
+    if normalized == "UNRANKED" {
+        return Ok(vec![String::new()]);
+    }
+
+    if TIERS.contains(&normalized.as_str()) {
+        return Ok(vec![normalized]);
+    }
+
+    if let Some(floor) = normalized.strip_suffix("_PLUS")
+        && let Some(index) = TIERS.iter().position(|&tier| tier == floor)
+    {
+        let bucket = TIERS[index..]
+            .iter()
+            .map(|&tier| tier.to_string())
+            .collect();
+
+        return Ok(bucket);
+    }
+
+    Err(ApiError::BadRequest(format!(
+        "invalid tier {raw:?}; expected a tier, a <tier>_plus bucket, unranked, or all"
+    )))
+}
+
+// An empty result means every region.
+fn parse_region(raw: Option<String>) -> Result<String, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(String::new());
+    };
+
+    let trimmed = raw.trim();
+
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return Ok(String::new());
+    }
+
+    let platform =
+        Platform::parse(trimmed).map_err(|error| ApiError::BadRequest(error.to_string()))?;
+
+    Ok(platform.as_str().to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,6 +314,7 @@ struct RiotIdQuery {
 struct ChampionRow {
     champion_id: i32,
     champion_name: String,
+    team_position: String,
     games: i64,
     wins: i64,
     win_rate: f64,
@@ -222,34 +327,45 @@ struct ChampionRow {
     gold_average: f64,
 }
 
-async fn aram_champions(
+async fn champions_list(
     State(state): State<AppState>,
     Query(query): Query<ChampionQuery>,
 ) -> Result<Json<Vec<ChampionRow>>, ApiError> {
     let queue = query.queue.unwrap_or(i32::from(QUEUE_ARAM));
+    let role = parse_role(query.role)?;
+    let tiers = parse_tier(query.tier)?;
+    let region = parse_region(query.region)?;
 
     let Some(patch) = resolve_patch(&state.store, query.patch).await? else {
         return Ok(Json(Vec::new()));
     };
 
-    let (champions, total) = tokio::join!(
-        state.store.champion_stats(&patch, queue),
-        state.store.queue_total(&patch, queue),
+    let (champions, totals) = tokio::join!(
+        state
+            .store
+            .champion_statistics(&patch, queue, &region, &tiers, role.as_deref()),
+        state.store.segment_totals(&patch, queue, &region, &tiers),
     );
 
     let champions = champions?;
-    let total = total?.unwrap_or(0);
+    let matches_total = matches_equivalent(&totals?, !tiers.is_empty());
 
-    let rows = champions.iter().map(|entry| to_row(entry, total)).collect();
+    let rows = champions
+        .iter()
+        .map(|entry| to_row(entry, matches_total))
+        .collect();
 
     Ok(Json(rows))
 }
 
-async fn aram_tier(
+async fn tier_list(
     State(state): State<AppState>,
     Query(query): Query<TierQuery>,
 ) -> Result<Json<Vec<ChampionRow>>, ApiError> {
     let queue = query.queue.unwrap_or(i32::from(QUEUE_ARAM));
+    let role = parse_role(query.role)?;
+    let tiers = parse_tier(query.tier)?;
+    let region = parse_region(query.region)?;
     let games_min = query.games_min.unwrap_or(TIER_GAMES_MIN).max(1);
 
     debug_assert!(games_min >= 1, "games_min clamped below one");
@@ -258,17 +374,52 @@ async fn aram_tier(
         return Ok(Json(Vec::new()));
     };
 
-    let (champions, total) = tokio::join!(
-        state.store.champion_stats_ranked(&patch, queue, games_min),
-        state.store.queue_total(&patch, queue),
+    let (champions, totals) = tokio::join!(
+        state.store.champion_statistics_ranked(
+            &patch,
+            queue,
+            &region,
+            &tiers,
+            role.as_deref(),
+            games_min
+        ),
+        state.store.segment_totals(&patch, queue, &region, &tiers),
     );
 
     let champions = champions?;
-    let total = total?.unwrap_or(0);
+    let matches_total = matches_equivalent(&totals?, !tiers.is_empty());
 
-    let rows = champions.iter().map(|entry| to_row(entry, total)).collect();
+    let rows = champions
+        .iter()
+        .map(|entry| to_row(entry, matches_total))
+        .collect();
 
     Ok(Json(rows))
+}
+
+// The pick-rate denominator. Without a tier filter the match count is exact.
+// A tier cut has no direct match count (one match seats many tiers), so the
+// denominator derives from participant slots: segment participants divided by
+// the queue's seats per match, which the unfiltered totals establish exactly.
+#[allow(clippy::cast_precision_loss)]
+fn matches_equivalent(totals: &SegmentTotals, tier_filtered: bool) -> f64 {
+    debug_assert!(totals.matches >= 0, "match count must not be negative");
+    debug_assert!(
+        totals.participants_segment <= totals.participants,
+        "segment cannot exceed the whole"
+    );
+
+    if !tier_filtered {
+        return totals.matches as f64;
+    }
+
+    if totals.matches == 0 || totals.participants == 0 {
+        return 0.0;
+    }
+
+    let seats_per_match = totals.participants as f64 / totals.matches as f64;
+
+    totals.participants_segment as f64 / seats_per_match
 }
 
 #[derive(Debug, Serialize)]
@@ -365,7 +516,7 @@ struct ChampionBuild {
 async fn champion_build(
     State(state): State<AppState>,
     Path(champion_id): Path<i32>,
-    Query(query): Query<ChampionQuery>,
+    Query(query): Query<BuildQuery>,
 ) -> Result<Json<ChampionBuild>, ApiError> {
     if champion_id <= 0 {
         return Err(ApiError::BadRequest(
@@ -374,6 +525,8 @@ async fn champion_build(
     }
 
     let queue = query.queue.unwrap_or(i32::from(QUEUE_ARAM));
+    let role = parse_role(query.role)?.unwrap_or_default();
+    let tiers = parse_tier(query.tier)?;
     let names = state.names.as_deref();
 
     let Some(patch) = resolve_patch(&state.store, query.patch).await? else {
@@ -385,34 +538,34 @@ async fn champion_build(
     let db = &state.store;
 
     let items = db
-        .champion_items(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_items(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let keystones = db
-        .champion_keystones(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_keystones(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let spells = db
-        .champion_spell_pairs(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_spell_pairs(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let runes = db
-        .champion_rune_styles(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_rune_styles(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let pages = db
-        .champion_rune_pages(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_rune_pages(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let skills = db
-        .champion_skill_orders(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_skill_orders(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let sequences = db
-        .champion_skill_sequences(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_skill_sequences(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let starts = db
-        .champion_item_starts(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_item_starts(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let cores = db
-        .champion_item_cores(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_item_cores(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
     let boots = db
-        .champion_boots(&patch, queue, champion_id, BUILD_LIMIT)
+        .champion_boots(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
         .await?;
 
     let build = ChampionBuild {
@@ -458,6 +611,8 @@ fn empty_build(champion_id: i32, queue: i32, names: Option<&Names>) -> ChampionB
 struct PairQuery {
     patch: Option<String>,
     queue: Option<i32>,
+    role: Option<String>,
+    tier: Option<String>,
     games_min: Option<i64>,
     limit: Option<i64>,
 }
@@ -483,6 +638,8 @@ async fn champion_matchups(
     }
 
     let queue = query.queue.unwrap_or(i32::from(QUEUE_ARAM));
+    let role = parse_role(query.role)?.unwrap_or_default();
+    let tiers = parse_tier(query.tier)?;
     let games_min = query.games_min.unwrap_or(MATCHUP_GAMES_MIN).max(1);
     let limit = query
         .limit
@@ -493,9 +650,16 @@ async fn champion_matchups(
         return Ok(Json(Vec::new()));
     };
 
+    let filter = PairFilter {
+        tiers: &tiers,
+        team_position: &role,
+        games_min,
+        limit,
+    };
+
     let rows = state
         .store
-        .champion_matchups(&patch, queue, champion_id, games_min, limit)
+        .champion_matchups(&patch, queue, champion_id, filter)
         .await?;
 
     Ok(Json(map_pairs(&rows, state.names.as_deref())))
@@ -513,6 +677,8 @@ async fn champion_synergies(
     }
 
     let queue = query.queue.unwrap_or(i32::from(QUEUE_ARAM));
+    let role = parse_role(query.role)?.unwrap_or_default();
+    let tiers = parse_tier(query.tier)?;
     let games_min = query.games_min.unwrap_or(MATCHUP_GAMES_MIN).max(1);
     let limit = query
         .limit
@@ -523,9 +689,16 @@ async fn champion_synergies(
         return Ok(Json(Vec::new()));
     };
 
+    let filter = PairFilter {
+        tiers: &tiers,
+        team_position: &role,
+        games_min,
+        limit,
+    };
+
     let rows = state
         .store
-        .champion_synergies(&patch, queue, champion_id, games_min, limit)
+        .champion_synergies(&patch, queue, champion_id, filter)
         .await?;
 
     Ok(Json(map_pairs(&rows, state.names.as_deref())))
@@ -602,15 +775,17 @@ async fn player_refresh(
 }
 
 #[derive(Debug, Serialize)]
-struct ServiceStats {
-    counts: CrawlStats,
+struct ServiceStatistics {
+    counts: CrawlStatistics,
     patches: Vec<String>,
 }
 
-async fn service_stats(State(state): State<AppState>) -> Result<Json<ServiceStats>, ApiError> {
+async fn service_statistics(
+    State(state): State<AppState>,
+) -> Result<Json<ServiceStatistics>, ApiError> {
     let (counts, patches) = tokio::join!(state.store.counts_estimated(), state.store.patches());
 
-    let body = ServiceStats {
+    let body = ServiceStatistics {
         counts: counts?,
         patches: patches?,
     };
@@ -641,7 +816,10 @@ async fn player_champions(
     Query(query): Query<LimitQuery>,
 ) -> Result<Json<Vec<PlayerChampionRow>>, ApiError> {
     let limit = clamp_limit(query.limit);
-    let champions = state.store.player_champion_stats(&puuid, limit).await?;
+    let champions = state
+        .store
+        .player_champion_statistics(&puuid, limit)
+        .await?;
 
     let rows = champions.iter().map(player_row).collect();
 
@@ -722,7 +900,7 @@ async fn player_by_riot_id(
     let limit = clamp_limit(query.limit);
     let champions = state
         .store
-        .player_champion_stats(&account.puuid, limit)
+        .player_champion_statistics(&account.puuid, limit)
         .await?;
     let matches = state.store.player_matches(&account.puuid, limit).await?;
 
@@ -765,10 +943,10 @@ fn map_builds(
         .collect()
 }
 
-fn map_item_sets(rows: &[LabeledCount], names: Option<&Names>) -> Vec<ItemSetEntry> {
+fn map_item_sets(rows: &[IdListCount], names: Option<&Names>) -> Vec<ItemSetEntry> {
     rows.iter()
         .map(|row| ItemSetEntry {
-            items: parse_items(&row.label, names),
+            items: build_items(&row.ids, names, Names::item),
             games: row.games,
             wins: row.wins,
             win_rate: win_rate(row.wins, row.games),
@@ -776,13 +954,16 @@ fn map_item_sets(rows: &[LabeledCount], names: Option<&Names>) -> Vec<ItemSetEnt
         .collect()
 }
 
-fn parse_items(csv: &str, names: Option<&Names>) -> Vec<BuildItem> {
-    csv.split(',')
-        .filter_map(|token| token.parse::<i32>().ok())
-        .map(|id| BuildItem {
+fn build_items(
+    ids: &[i32],
+    names: Option<&Names>,
+    lookup: fn(&Names, i32) -> Option<&str>,
+) -> Vec<BuildItem> {
+    ids.iter()
+        .map(|&id| BuildItem {
             id,
             name: names
-                .and_then(|resolver| resolver.item(id))
+                .and_then(|resolver| lookup(resolver, id))
                 .map(str::to_string),
         })
         .collect()
@@ -793,24 +974,12 @@ fn map_rune_pages(rows: &[RunePageCount], names: Option<&Names>) -> Vec<RunePage
         .map(|row| RunePageEntry {
             primary_style: row.perk_primary_style,
             sub_style: row.perk_sub_style,
-            primary: parse_runes(&row.perk_primary_csv, names),
-            sub: parse_runes(&row.perk_sub_csv, names),
-            shards: parse_runes(&row.perk_shard_csv, names),
+            primary: build_items(&row.perk_primary_ids, names, Names::rune),
+            sub: build_items(&row.perk_sub_ids, names, Names::rune),
+            shards: build_items(&row.perk_shard_ids, names, Names::rune),
             games: row.games,
             wins: row.wins,
             win_rate: win_rate(row.wins, row.games),
-        })
-        .collect()
-}
-
-fn parse_runes(csv: &str, names: Option<&Names>) -> Vec<BuildItem> {
-    csv.split(',')
-        .filter_map(|token| token.parse::<i32>().ok())
-        .map(|id| BuildItem {
-            id,
-            name: names
-                .and_then(|resolver| resolver.rune(id))
-                .map(str::to_string),
         })
         .collect()
 }
@@ -826,10 +995,10 @@ fn map_skills(rows: &[SkillOrderCount]) -> Vec<SkillOrderEntry> {
         .collect()
 }
 
-fn map_skill_sequences(rows: &[LabeledCount]) -> Vec<SkillSequenceEntry> {
+fn map_skill_sequences(rows: &[IdListCount]) -> Vec<SkillSequenceEntry> {
     rows.iter()
         .map(|row| SkillSequenceEntry {
-            sequence: slots_to_letters(&row.label),
+            sequence: slots_to_letters(&row.ids),
             games: row.games,
             wins: row.wins,
             win_rate: win_rate(row.wins, row.games),
@@ -837,13 +1006,14 @@ fn map_skill_sequences(rows: &[LabeledCount]) -> Vec<SkillSequenceEntry> {
         .collect()
 }
 
-fn slots_to_letters(csv: &str) -> String {
-    csv.split(',')
+fn slots_to_letters(slots: &[i32]) -> String {
+    slots
+        .iter()
         .map(|slot| match slot {
-            "1" => "Q",
-            "2" => "W",
-            "3" => "E",
-            "4" => "R",
+            1 => "Q",
+            2 => "W",
+            3 => "E",
+            4 => "R",
             _ => "?",
         })
         .collect::<Vec<_>>()
@@ -887,7 +1057,7 @@ fn map_runes(rows: &[StylePairCount], names: Option<&Names>) -> Vec<RuneStyleEnt
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn player_row(stat: &PlayerChampionStat) -> PlayerChampionRow {
+fn player_row(stat: &PlayerChampionStatistic) -> PlayerChampionRow {
     debug_assert!(stat.games >= 0, "game count must not be negative");
     debug_assert!(stat.wins <= stat.games, "wins cannot exceed games");
 
@@ -928,16 +1098,16 @@ async fn resolve_patch(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn to_row(stat: &ChampionStat, matches_total: i64) -> ChampionRow {
+fn to_row(stat: &ChampionStatistic, matches_total: f64) -> ChampionRow {
     debug_assert!(stat.games >= 0, "game count must not be negative");
     debug_assert!(stat.wins <= stat.games, "wins cannot exceed games");
-    debug_assert!(matches_total >= 0, "match total must not be negative");
+    debug_assert!(matches_total >= 0.0, "match total must not be negative");
 
     let games = stat.games.max(1) as f64;
     let deaths = stat.deaths_sum.max(1) as f64;
 
-    let pick_rate = if matches_total > 0 {
-        stat.games as f64 / matches_total as f64
+    let pick_rate = if matches_total > 0.0 {
+        stat.games as f64 / matches_total
     } else {
         0.0
     };
@@ -945,6 +1115,7 @@ fn to_row(stat: &ChampionStat, matches_total: i64) -> ChampionRow {
     ChampionRow {
         champion_id: stat.champion_id,
         champion_name: stat.champion_name.clone(),
+        team_position: stat.team_position.clone(),
         games: stat.games,
         wins: stat.wins,
         win_rate: stat.wins as f64 / games,

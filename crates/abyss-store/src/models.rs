@@ -45,22 +45,25 @@ pub struct ParticipantRecord {
     pub perk_keystone: i32,
     pub perk_primary_style: i32,
     pub perk_sub_style: i32,
-    pub perk_primary_csv: String,
-    pub perk_sub_csv: String,
-    pub perk_shard_csv: String,
+    pub perk_primary_ids: Vec<i32>,
+    pub perk_sub_ids: Vec<i32>,
+    pub perk_shard_ids: Vec<i32>,
 }
 
 #[derive(Clone, Debug, FromRow)]
 pub struct AccountClaim {
     pub puuid: String,
     pub platform: String,
+    pub tier: String,
+    pub tier_fetched_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, FromRow, Serialize)]
-pub struct ChampionStat {
+pub struct ChampionStatistic {
     pub patch: String,
     pub queue_id: i32,
     pub champion_id: i32,
+    pub team_position: String,
     pub champion_name: String,
     pub games: i64,
     pub wins: i64,
@@ -87,6 +90,7 @@ pub struct MatchParticipant {
     pub champion_id: i32,
     pub champion_name: String,
     pub team_id: i32,
+    pub tier: String,
     pub win: bool,
     pub kills: i32,
     pub deaths: i32,
@@ -119,7 +123,7 @@ pub struct QueueCatalogEntry {
 }
 
 #[derive(Clone, Debug, FromRow, Serialize)]
-pub struct CrawlStats {
+pub struct CrawlStatistics {
     pub accounts_pending: i64,
     pub accounts_done: i64,
     pub matches_stored: i64,
@@ -164,9 +168,9 @@ pub struct SkillOrderCount {
 
 #[derive(Clone, Debug, FromRow, Serialize)]
 pub struct RunePageCount {
-    pub perk_primary_csv: String,
-    pub perk_sub_csv: String,
-    pub perk_shard_csv: String,
+    pub perk_primary_ids: Vec<i32>,
+    pub perk_sub_ids: Vec<i32>,
+    pub perk_shard_ids: Vec<i32>,
     pub perk_primary_style: i32,
     pub perk_sub_style: i32,
     pub games: i64,
@@ -186,25 +190,33 @@ pub struct ParticipantTimelineRecord {
     pub patch: String,
     pub queue_id: i32,
     pub champion_id: i32,
+    pub team_position: String,
     pub win: bool,
-    pub skill_order: String,
+    pub skill_order: Vec<i32>,
     pub skill_max_order: String,
-    pub skill_sequence: String,
-    pub item_order: String,
-    pub item_start: String,
-    pub item_core: String,
+    pub skill_sequence: Vec<i32>,
+    pub item_order: Vec<i32>,
+    pub item_start: Vec<i32>,
+    pub item_core: Vec<i32>,
     pub boots: i32,
 }
 
 #[derive(Clone, Debug, FromRow, Serialize)]
-pub struct LabeledCount {
-    pub label: String,
+pub struct IdListCount {
+    pub ids: Vec<i32>,
     pub games: i64,
     pub wins: i64,
 }
 
 #[derive(Clone, Debug, FromRow, Serialize)]
-pub struct PlayerChampionStat {
+pub struct SegmentTotals {
+    pub matches: i64,
+    pub participants: i64,
+    pub participants_segment: i64,
+}
+
+#[derive(Clone, Debug, FromRow, Serialize)]
+pub struct PlayerChampionStatistic {
     pub champion_id: i32,
     pub champion_name: String,
     pub games: i64,

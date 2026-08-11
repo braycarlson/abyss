@@ -142,17 +142,21 @@ fn admission_denial(
         return None;
     }
 
-    if request.method() == Method::POST && state.config.bearer_token.is_none() {
-        return Some((
-            StatusCode::FORBIDDEN,
-            "mutating requests are disabled without an api token",
-        ));
-    }
+    // Player refresh is client-triggered (desktop app, later anonymous web users) and already
+    // per-IP rate limited below; the bearer gate covers privileged mutations only.
+    let refresh_route = path.starts_with(RIOT_PROXY_PATH_PREFIX) && path.ends_with("/refresh");
 
-    if let Some(token) = &state.config.bearer_token
-        && !authorized(request, token)
-    {
-        return Some((StatusCode::UNAUTHORIZED, "missing or invalid bearer token"));
+    if request.method() == Method::POST && !refresh_route {
+        let Some(token) = &state.config.bearer_token else {
+            return Some((
+                StatusCode::FORBIDDEN,
+                "mutating requests are disabled without an api token",
+            ));
+        };
+
+        if !authorized(request, token) {
+            return Some((StatusCode::UNAUTHORIZED, "missing or invalid bearer token"));
+        }
     }
 
     if path.starts_with(RIOT_PROXY_PATH_PREFIX) && !state.riot_rate_limiter.admit(ip, now_ms) {

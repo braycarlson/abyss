@@ -6,7 +6,6 @@ pub const WORKERS_PER_ROUTE_MAX: u32 = 64;
 pub const IDS_PER_ACCOUNT_MAX: u32 = 1_000;
 pub const RESEED_INTERVAL_HOURS_MAX: u32 = 168;
 pub const AGGREGATE_INTERVAL_MINUTES_MAX: u32 = 1_440;
-pub const AGGREGATE_MATCHES_MIN_MAX: u32 = 100_000;
 pub const REVISIT_AFTER_HOURS_MAX: u32 = 720;
 pub const REVISIT_BATCH_MAX: u32 = 100_000;
 pub const RECOVER_INTERVAL_MINUTES_MAX: u32 = 1_440;
@@ -22,10 +21,10 @@ pub struct CrawlConfig {
     pub workers_per_route: u32,
     pub ids_per_account: u32,
     pub fetch_timeline: bool,
+    pub fetch_rank: bool,
     pub service_mode: bool,
     pub reseed_interval_hours: u32,
     pub aggregate_interval_minutes: u32,
-    pub aggregate_matches_min: u32,
     pub revisit_after_hours: u32,
     pub revisit_batch: u32,
     pub recover_interval_minutes: u32,
@@ -58,16 +57,16 @@ impl Default for CrawlConfig {
     fn default() -> CrawlConfig {
         CrawlConfig {
             regions: vec![Platform::Kr, Platform::Euw1, Platform::Na1],
-            focus_queues: vec![crate::QUEUE_ARAM],
+            focus_queues: Vec::new(),
             patch_floor: None,
             since_unix: None,
             workers_per_route: 4,
             ids_per_account: 50,
             fetch_timeline: false,
+            fetch_rank: true,
             service_mode: false,
             reseed_interval_hours: 24,
             aggregate_interval_minutes: 15,
-            aggregate_matches_min: 50,
             revisit_after_hours: 24,
             revisit_batch: 10_000,
             recover_interval_minutes: 10,

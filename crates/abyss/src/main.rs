@@ -1,6 +1,5 @@
 mod config;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,12 +7,11 @@ use abyss_collect::{Crawler, seed_ladders};
 use abyss_core::{CrawlConfig, now_ms};
 use abyss_store::Store;
 use anyhow::{Context, anyhow};
-use rift::{RiotApi, RiotApiConfig};
+use rift::{LimiterSettings, RiotApi, RiotApiConfig};
 use tokio::sync::watch;
 
+const CRAWL_USAGE_PERMILLE: u16 = 900;
 const REVISIT_TICK_MINUTES: u64 = 60;
-const AGGREGATE_FORCE_MS: i64 = 6 * 3_600_000;
-const AGGREGATE_PATCHES_MAX: usize = 1_024;
 
 enum Command {
     Aggregate,
@@ -37,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Migrate => cmd_migrate().await,
         Command::Run => cmd_run().await,
         Command::Seed => cmd_seed().await,
-        Command::Stats => cmd_stats().await,
+        Command::Stats => cmd_statistics().await,
     }
 }
 
@@ -50,10 +48,10 @@ fn parse_command() -> anyhow::Result<Command> {
         Some("migrate") => Command::Migrate,
         Some("run") => Command::Run,
         Some("seed") => Command::Seed,
-        Some("stats") => Command::Stats,
+        Some("statistics") => Command::Stats,
         other => {
             return Err(anyhow!(
-                "usage: abyss <migrate|seed|crawl|aggregate [patch]|run|stats>, got {other:?}"
+                "usage: abyss <migrate|seed|crawl|aggregate [patch]|run|statistics>, got {other:?}"
             ));
         }
     };
@@ -107,7 +105,16 @@ async fn shutdown_signal() {
 }
 
 fn build_api() -> anyhow::Result<RiotApi> {
-    let config = RiotApiConfig::from_env().context("set RGAPI_KEY or RIOT_API_KEY")?;
+    let mut config = RiotApiConfig::from_env().context("set RGAPI_KEY or RIOT_API_KEY")?;
+
+    // The collector shares one application quota with abyss-serve's riot id
+    // resolution; capping crawl usage below the ceiling leaves headroom so
+    // player lookups and refreshes are not starved into 429 waits.
+    config.limiter_settings = LimiterSettings {
+        usage_permille: CRAWL_USAGE_PERMILLE,
+        ..LimiterSettings::default()
+    };
+
     let api = RiotApi::new(config)?;
 
     Ok(api)
@@ -229,25 +236,22 @@ async fn reseed_loop(
     }
 }
 
+// Incremental aggregation makes the tick cost proportional to new matches,
+// so no debounce is needed: every interval folds whatever arrived since each
+// patch's watermark. The startup pass catches up on anything collected while
+// the service was down.
 async fn aggregate_loop(
     store: Store,
     crawl_config: Arc<CrawlConfig>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut since = now_ms();
-
-    if let Err(error) = store.rebuild_stats(now_ms(), None).await {
-        tracing::error!(error = %error, "initial aggregate failed");
+    match abyss_aggregate::incremental(&store).await {
+        Ok(patches) if patches.is_empty() => {}
+        Ok(patches) => tracing::info!(?patches, "startup aggregate caught up"),
+        Err(error) => tracing::error!(error = %error, "startup aggregate failed"),
     }
 
-    let startup_ms = now_ms();
     let interval = Duration::from_secs(u64::from(crawl_config.aggregate_interval_minutes) * 60);
-
-    // A patch rebuild is a full recompute, so debounce: rebuild only once
-    // enough new matches accumulate, with a force window so trickle patches
-    // still converge.
-    let mut pending: HashMap<String, i64> = HashMap::new();
-    let mut rebuilt_at: HashMap<String, i64> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -259,67 +263,12 @@ async fn aggregate_loop(
             return;
         }
 
-        let tick_start = now_ms();
-
-        let fetched = match store.patches_fetched_since(since).await {
-            Ok(counts) => counts,
-            Err(error) => {
-                tracing::error!(error = %error, "aggregate probe failed");
-
-                continue;
-            }
-        };
-
-        for (patch, count) in fetched {
-            *pending.entry(patch).or_insert(0) += count;
+        match abyss_aggregate::incremental(&store).await {
+            Ok(patches) if patches.is_empty() => {}
+            Ok(patches) => tracing::info!(?patches, "aggregated"),
+            Err(error) => tracing::error!(error = %error, "aggregate failed"),
         }
-
-        assert!(
-            pending.len() <= AGGREGATE_PATCHES_MAX,
-            "pending patch set must stay bounded"
-        );
-
-        let now = now_ms();
-
-        let due: Vec<String> = pending
-            .iter()
-            .filter(|&(patch, &count)| {
-                let last = rebuilt_at
-                    .get(patch.as_str())
-                    .copied()
-                    .unwrap_or(startup_ms);
-
-                aggregate_due(count, last, now, crawl_config.aggregate_matches_min)
-            })
-            .map(|(patch, _)| patch.clone())
-            .collect();
-
-        for patch in due {
-            match store.rebuild_stats(now_ms(), Some(&patch)).await {
-                Ok(()) => {
-                    pending.remove(&patch);
-                    rebuilt_at.insert(patch, now_ms());
-                }
-                Err(error) => tracing::error!(error = %error, patch, "aggregate failed"),
-            }
-        }
-
-        since = tick_start;
     }
-}
-
-fn aggregate_due(pending_matches: i64, rebuilt_at_ms: i64, now_ms: i64, matches_min: u32) -> bool {
-    assert!(matches_min >= 1, "aggregate threshold must be positive");
-
-    if pending_matches <= 0 {
-        return false;
-    }
-
-    if pending_matches >= i64::from(matches_min) {
-        return true;
-    }
-
-    now_ms.saturating_sub(rebuilt_at_ms) >= AGGREGATE_FORCE_MS
 }
 
 async fn revisit_loop(
@@ -353,7 +302,7 @@ async fn revisit_loop(
     }
 }
 
-async fn cmd_stats() -> anyhow::Result<()> {
+async fn cmd_statistics() -> anyhow::Result<()> {
     let store = Store::connect_and_migrate(&config::database_url()).await?;
 
     let counts = store.counts().await?;
@@ -391,31 +340,4 @@ async fn cmd_aggregate() -> anyhow::Result<()> {
     );
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{AGGREGATE_FORCE_MS, aggregate_due};
-
-    #[test]
-    fn aggregate_waits_below_threshold() {
-        assert!(!aggregate_due(0, 0, 1_000, 50));
-        assert!(!aggregate_due(49, 1_000, 2_000, 50));
-
-        assert!(aggregate_due(50, 1_000, 2_000, 50));
-        assert!(aggregate_due(5_000, 1_000, 2_000, 50));
-    }
-
-    #[test]
-    fn aggregate_forces_stale_trickle_patches() {
-        let rebuilt = 1_000;
-
-        assert!(!aggregate_due(
-            1,
-            rebuilt,
-            rebuilt + AGGREGATE_FORCE_MS - 1,
-            50
-        ));
-        assert!(aggregate_due(1, rebuilt, rebuilt + AGGREGATE_FORCE_MS, 50));
-    }
 }

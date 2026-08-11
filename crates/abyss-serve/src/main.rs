@@ -42,7 +42,9 @@ async fn main() -> anyhow::Result<()> {
     let key_type = config::riot_key_type()?;
 
     if api_config.bearer_token.is_none() {
-        tracing::warn!("ABYSS_API_TOKEN unset; read endpoints are public, mutating routes 403");
+        tracing::warn!(
+            "ABYSS_API_TOKEN unset; reads and player refresh are public, other mutating routes 403"
+        );
     }
 
     if key_type != "production" {
@@ -54,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tracing::info!(
-        auth = api_config.bearer_token.is_some(),
+        mutating_auth = api_config.bearer_token.is_some(),
         cors_origin = api_config.cors_origin.as_str(),
         rate_limit_per_minute = api_config.rate_limit_per_minute,
         dragon_rate_limit_per_minute = api_config.dragon_rate_limit_per_minute,

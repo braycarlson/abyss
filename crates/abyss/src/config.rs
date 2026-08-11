@@ -1,19 +1,18 @@
 use std::env;
 
 use abyss_core::config::{
-    AGGREGATE_INTERVAL_MINUTES_MAX, AGGREGATE_MATCHES_MIN_MAX, CLAIM_TTL_MINUTES_MAX,
-    CLAIM_TTL_MINUTES_MIN, IDS_PER_ACCOUNT_MAX, RECOVER_INTERVAL_MINUTES_MAX,
-    RESEED_INTERVAL_HOURS_MAX, REVISIT_AFTER_HOURS_MAX, REVISIT_BATCH_MAX, WORKERS_PER_ROUTE_MAX,
+    AGGREGATE_INTERVAL_MINUTES_MAX, CLAIM_TTL_MINUTES_MAX, CLAIM_TTL_MINUTES_MIN,
+    IDS_PER_ACCOUNT_MAX, RECOVER_INTERVAL_MINUTES_MAX, RESEED_INTERVAL_HOURS_MAX,
+    REVISIT_AFTER_HOURS_MAX, REVISIT_BATCH_MAX, WORKERS_PER_ROUTE_MAX,
 };
-use abyss_core::{CrawlConfig, Patch, Platform, QUEUE_ARAM, SeedTarget};
+use abyss_core::{CrawlConfig, Patch, Platform, SeedTarget};
 use anyhow::{Context, anyhow};
 
-const DATABASE_URL_DEFAULT: &str = "postgres://abyss:abyss@localhost:5432/abyss";
+const DATABASE_URL_DEFAULT: &str = "postgres://abyss:abyss@127.0.0.1:5432/abyss";
 const WORKERS_DEFAULT: u32 = 4;
 const IDS_PER_ACCOUNT_DEFAULT: u32 = 50;
 const RESEED_INTERVAL_HOURS_DEFAULT: u32 = 24;
 const AGGREGATE_INTERVAL_MINUTES_DEFAULT: u32 = 15;
-const AGGREGATE_MATCHES_MIN_DEFAULT: u32 = 50;
 const REVISIT_AFTER_HOURS_DEFAULT: u32 = 24;
 const REVISIT_BATCH_DEFAULT: u32 = 10_000;
 const RECOVER_INTERVAL_MINUTES_DEFAULT: u32 = 10;
@@ -37,6 +36,10 @@ pub fn crawl_config() -> anyhow::Result<CrawlConfig> {
 
     let fetch_timeline = env_bool("ABYSS_TIMELINE", false)?;
 
+    // Rank collection costs one league-v4 request per account visit; keys
+    // that cannot afford it turn it off and aggregate under the empty tier.
+    let fetch_rank = env_bool("ABYSS_FETCH_RANK", true)?;
+
     let reseed_interval_hours = env_u32("ABYSS_RESEED_HOURS", RESEED_INTERVAL_HOURS_DEFAULT)?
         .clamp(1, RESEED_INTERVAL_HOURS_MAX);
 
@@ -45,10 +48,6 @@ pub fn crawl_config() -> anyhow::Result<CrawlConfig> {
         AGGREGATE_INTERVAL_MINUTES_DEFAULT,
     )?
     .clamp(1, AGGREGATE_INTERVAL_MINUTES_MAX);
-
-    let aggregate_matches_min =
-        env_u32("ABYSS_AGGREGATE_MATCHES_MIN", AGGREGATE_MATCHES_MIN_DEFAULT)?
-            .clamp(1, AGGREGATE_MATCHES_MIN_MAX);
 
     let revisit_after_hours = env_u32("ABYSS_REVISIT_HOURS", REVISIT_AFTER_HOURS_DEFAULT)?
         .clamp(1, REVISIT_AFTER_HOURS_MAX);
@@ -71,10 +70,10 @@ pub fn crawl_config() -> anyhow::Result<CrawlConfig> {
         workers_per_route,
         ids_per_account,
         fetch_timeline,
+        fetch_rank,
         service_mode: false,
         reseed_interval_hours,
         aggregate_interval_minutes,
-        aggregate_matches_min,
         revisit_after_hours,
         revisit_batch,
         recover_interval_minutes,
@@ -115,8 +114,10 @@ fn default_regions() -> Vec<Platform> {
 }
 
 fn queues() -> anyhow::Result<Vec<u16>> {
+    // Unset means every queue; ABYSS_QUEUES narrows collection when a key
+    // cannot afford the full match volume.
     let Ok(raw) = env::var("ABYSS_QUEUES") else {
-        return Ok(vec![QUEUE_ARAM]);
+        return Ok(Vec::new());
     };
 
     let trimmed = raw.trim();

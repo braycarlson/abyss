@@ -1,12 +1,19 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
 use crate::error::StoreError;
 use crate::models::{
-    AccountClaim, ChampionStat, CrawlStats, IdWinCount, LabeledCount, MatchMeta, MatchParticipant,
-    MatchPending, MatchRecord, ParticipantRecord, ParticipantTimelineRecord, PlayerChampionStat,
-    PlayerMatch, QueueCatalogEntry, RunePageCount, SkillOrderCount, SpellPairCount, StylePairCount,
+    AccountClaim, ChampionStatistic, CrawlStatistics, IdListCount, IdWinCount, MatchMeta,
+    MatchParticipant, MatchPending, MatchRecord, ParticipantRecord, ParticipantTimelineRecord,
+    PlayerChampionStatistic, PlayerMatch, QueueCatalogEntry, RunePageCount, SegmentTotals,
+    SkillOrderCount, SpellPairCount, StylePairCount,
 };
+use crate::rollup;
+
+pub use crate::rollup::AGGREGATE_LAG_MS;
 
 const CONNECTIONS_MAX: u32 = 16;
 pub const PARTICIPANTS_PER_MATCH_MAX: usize = 16;
@@ -14,11 +21,26 @@ pub const PARTICIPANTS_PER_MATCH_MAX: usize = 16;
 const BATCH_CHUNK_MAX: usize = 500;
 const BATCH_TOTAL_MAX: usize = 100_000;
 
-type Transaction = sqlx::Transaction<'static, sqlx::Postgres>;
+const PATCH_COMPONENT_DIGITS_MAX: usize = 4;
+
+const PARTITIONED_TABLES: [&str; 3] = ["match_record", "participant", "participant_timeline"];
+
+pub(crate) type Transaction = sqlx::Transaction<'static, sqlx::Postgres>;
+
+// Matchup and synergy reads take four mixable filter values; the struct keeps
+// the call sites honest about which is which.
+#[derive(Clone, Copy, Debug)]
+pub struct PairFilter<'a> {
+    pub tiers: &'a [String],
+    pub team_position: &'a str,
+    pub games_min: i64,
+    pub limit: i64,
+}
 
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    partitions: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Store {
@@ -30,7 +52,10 @@ impl Store {
             .connect(url)
             .await?;
 
-        Ok(Store { pool })
+        Ok(Store {
+            pool,
+            partitions: Arc::new(Mutex::new(HashSet::new())),
+        })
     }
 
     pub async fn connect_and_migrate(url: &str) -> Result<Store, StoreError> {
@@ -95,6 +120,7 @@ impl Store {
         puuids: &[String],
         platform: &str,
         priority: i32,
+        tier: &str,
         now: i64,
     ) -> Result<u64, StoreError> {
         assert!(!platform.is_empty(), "platform must not be empty");
@@ -107,14 +133,15 @@ impl Store {
 
         for chunk in puuids.chunks(BATCH_CHUNK_MAX) {
             let result = sqlx::query(
-                "INSERT INTO account (puuid, platform, priority, status, discovered_at) \
-                 SELECT puuid, $2, $3, 'pending', $4 FROM unnest($1::text[]) AS t(puuid) \
+                "INSERT INTO account (puuid, platform, priority, status, discovered_at, tier) \
+                 SELECT puuid, $2, $3, 'pending', $4, $5 FROM unnest($1::text[]) AS t(puuid) \
                  ON CONFLICT DO NOTHING",
             )
             .bind(chunk)
             .bind(platform)
             .bind(priority)
             .bind(now)
+            .bind(tier)
             .execute(&self.pool)
             .await?;
 
@@ -145,7 +172,7 @@ impl Store {
              SET status = 'claimed', crawled_at = $3 \
              FROM claimed \
              WHERE account.puuid = claimed.puuid \
-             RETURNING account.puuid, account.platform",
+             RETURNING account.puuid, account.platform, account.tier, account.tier_fetched_at",
         )
         .bind(platforms)
         .bind(limit)
@@ -154,6 +181,24 @@ impl Store {
         .await?;
 
         Ok(claims)
+    }
+
+    pub async fn set_account_tier(
+        &self,
+        puuid: &str,
+        tier: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        assert!(!puuid.is_empty(), "puuid must not be empty");
+
+        sqlx::query("UPDATE account SET tier = $2, tier_fetched_at = $3 WHERE puuid = $1")
+            .bind(puuid)
+            .bind(tier)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
     }
 
     pub async fn mark_account_done(&self, puuid: &str, now: i64) -> Result<(), StoreError> {
@@ -237,10 +282,58 @@ impl Store {
         Ok(skipped.unwrap_or(false))
     }
 
+    // A LIST partition must exist before the first row of a patch arrives;
+    // there is no DEFAULT partition, so a missed call fails the insert loudly
+    // instead of hiding rows where pruning cannot see them. The in-memory set
+    // makes the steady-state cost a single hash probe.
+    pub async fn ensure_patch_partitions(&self, patch: &str) -> Result<(), StoreError> {
+        let suffix = patch_partition_suffix(patch);
+
+        {
+            let ensured = self.partitions.lock().expect("partition cache poisoned");
+
+            if ensured.contains(patch) {
+                return Ok(());
+            }
+        }
+
+        let mut transaction = self.pool.begin().await?;
+
+        // Concurrent workers meeting a brand-new patch serialize here;
+        // CREATE TABLE IF NOT EXISTS alone can still race inside catalogs.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(patch)
+            .execute(&mut *transaction)
+            .await?;
+
+        for table in PARTITIONED_TABLES {
+            let sql = format!(
+                "CREATE TABLE IF NOT EXISTS {table}_p{suffix} \
+                 PARTITION OF {table} FOR VALUES IN ('{patch}')"
+            );
+
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *transaction)
+                .await?;
+        }
+
+        transaction.commit().await?;
+
+        let mut ensured = self.partitions.lock().expect("partition cache poisoned");
+        ensured.insert(patch.to_string());
+
+        Ok(())
+    }
+
+    // Stores the match, its participants, and the frontier entries for every
+    // participant in one transaction. Folding the frontier upsert in is what
+    // lets participant rows resolve their surrogate account id and the tier
+    // known at crawl time with a single join.
     pub async fn store_match(
         &self,
         record: &MatchRecord,
         participants: &[ParticipantRecord],
+        priority: i32,
     ) -> Result<(), StoreError> {
         assert!(!record.match_id.is_empty(), "match id must not be empty");
         assert!(
@@ -248,12 +341,28 @@ impl Store {
             "too many participants for one match"
         );
 
+        self.ensure_patch_partitions(&record.patch).await?;
+
         let mut transaction = self.pool.begin().await?;
 
         insert_match(&mut transaction, record).await?;
 
         if !participants.is_empty() {
-            insert_participants(&mut transaction, participants).await?;
+            let puuids: Vec<String> = participants
+                .iter()
+                .map(|participant| participant.puuid.clone())
+                .collect();
+
+            upsert_accounts(
+                &mut transaction,
+                &puuids,
+                &record.platform,
+                priority,
+                record.fetched_at,
+            )
+            .await?;
+
+            insert_participants(&mut transaction, record, participants).await?;
         }
 
         sqlx::query("UPDATE match_seen SET status = 'fetched' WHERE match_id = $1")
@@ -271,6 +380,7 @@ impl Store {
     pub async fn store_timeline(
         &self,
         records: &[ParticipantTimelineRecord],
+        now: i64,
     ) -> Result<(), StoreError> {
         assert!(!records.is_empty(), "timeline records must not be empty");
         assert!(
@@ -278,101 +388,285 @@ impl Store {
             "too many timeline records for one match"
         );
 
+        self.ensure_patch_partitions(&records[0].patch).await?;
+
         let mut transaction = self.pool.begin().await?;
 
-        insert_timelines(&mut transaction, records).await?;
+        insert_timelines(&mut transaction, records, now).await?;
 
         transaction.commit().await?;
 
         Ok(())
     }
 
-    pub async fn rebuild_stats(&self, now: i64, patch: Option<&str>) -> Result<(), StoreError> {
+    // Full rebuild: the repair path. Clears the rollups and recomputes them
+    // from raw rows up to now minus the aggregation lag, then pins each
+    // patch's watermark to that upper bound so the incremental path resumes
+    // seamlessly without double counting the tail.
+    pub async fn rebuild_statistics(
+        &self,
+        now: i64,
+        patch: Option<&str>,
+    ) -> Result<(), StoreError> {
         if let Some(patch) = patch {
             assert!(!patch.is_empty(), "patch must not be empty");
         }
 
+        let upper = now - AGGREGATE_LAG_MS;
+
+        assert!(upper > 0, "rebuild horizon must be positive");
+
         let mut transaction = self.pool.begin().await?;
 
-        clear_rollups(&mut transaction, patch).await?;
-        rebuild_champion_stat(&mut transaction, now, patch).await?;
-        rebuild_queue_totals(&mut transaction, now, patch).await?;
-        rebuild_item_stat(&mut transaction, now, patch).await?;
-        rebuild_keystone_stat(&mut transaction, now, patch).await?;
-        rebuild_spell_pair_stat(&mut transaction, now, patch).await?;
-        rebuild_rune_style_stat(&mut transaction, now, patch).await?;
-        rebuild_rune_page_stat(&mut transaction, now, patch).await?;
-        rebuild_skill_order_stat(&mut transaction, now, patch).await?;
-        rebuild_item_start_stat(&mut transaction, now, patch).await?;
-        rebuild_item_core_stat(&mut transaction, now, patch).await?;
-        rebuild_boot_stat(&mut transaction, now, patch).await?;
-        rebuild_skill_sequence_stat(&mut transaction, now, patch).await?;
-        rebuild_matchup_stat(&mut transaction, now, patch).await?;
-        rebuild_synergy_stat(&mut transaction, now, patch).await?;
+        rollup::clear_rollups(&mut transaction, patch).await?;
+
+        let patches: Vec<String> = match patch {
+            Some(patch) => vec![patch.to_string()],
+            None => {
+                sqlx::query_scalar::<_, String>("SELECT DISTINCT patch FROM match_record")
+                    .fetch_all(&mut *transaction)
+                    .await?
+            }
+        };
+
+        for patch in &patches {
+            rollup::upsert_all(&mut transaction, now, patch, Some((0, upper))).await?;
+            rollup::set_watermark(&mut transaction, patch, upper).await?;
+        }
 
         transaction.commit().await?;
 
         Ok(())
     }
 
-    pub async fn champion_stats(
-        &self,
-        patch: &str,
-        queue_id: i32,
-    ) -> Result<Vec<ChampionStat>, StoreError> {
-        assert!(!patch.is_empty(), "patch must not be empty");
+    // Incremental aggregation: folds matches fetched inside
+    // (watermark, now - lag] into the rollups, one transaction per patch so a
+    // failure on one patch cannot poison the others. Returns the patches that
+    // received new data.
+    pub async fn aggregate_incremental(&self, now: i64) -> Result<Vec<String>, StoreError> {
+        let upper = now - AGGREGATE_LAG_MS;
 
-        let stats = sqlx::query_as::<_, ChampionStat>(
-            "SELECT patch, queue_id, champion_id, champion_name, games, wins, kills_sum, \
-                    deaths_sum, assists_sum, damage_sum, gold_sum \
-             FROM champion_stat \
-             WHERE patch = $1 AND queue_id = $2 \
-             ORDER BY games DESC",
-        )
-        .bind(patch)
-        .bind(queue_id)
-        .fetch_all(&self.pool)
-        .await?;
+        assert!(upper > 0, "aggregation horizon must be positive");
 
-        Ok(stats)
+        let patches = self.patches_crawled().await?;
+        let mut aggregated: Vec<String> = Vec::new();
+
+        for patch in patches {
+            let watermark = sqlx::query_scalar::<_, i64>(
+                "SELECT watermark_ms FROM aggregate_state WHERE patch = $1",
+            )
+            .bind(&patch)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            let lower = watermark.unwrap_or(0);
+
+            if lower >= upper {
+                continue;
+            }
+
+            // Timelines land in a later transaction than their match, so both
+            // fact tables are probed; a window with neither has nothing to add.
+            let has_new = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM match_record \
+                               WHERE patch = $1 AND fetched_at > $2 AND fetched_at <= $3) \
+                     OR EXISTS(SELECT 1 FROM participant_timeline \
+                               WHERE patch = $1 AND fetched_at > $2 AND fetched_at <= $3)",
+            )
+            .bind(&patch)
+            .bind(lower)
+            .bind(upper)
+            .fetch_one(&self.pool)
+            .await?;
+
+            if !has_new {
+                continue;
+            }
+
+            let mut transaction = self.pool.begin().await?;
+
+            rollup::upsert_all(&mut transaction, now, &patch, Some((lower, upper))).await?;
+            rollup::set_watermark(&mut transaction, &patch, upper).await?;
+
+            transaction.commit().await?;
+
+            aggregated.push(patch);
+        }
+
+        Ok(aggregated)
     }
 
-    pub async fn champion_stats_ranked(
+    // Segment filters follow one convention: an empty platform means every
+    // region, an empty tier list means every tier.
+    pub async fn champion_statistics(
         &self,
         patch: &str,
         queue_id: i32,
+        platform: &str,
+        tiers: &[String],
+        team_position: Option<&str>,
+    ) -> Result<Vec<ChampionStatistic>, StoreError> {
+        assert!(!patch.is_empty(), "patch must not be empty");
+
+        // Without a role the per-position rows collapse into one row per
+        // champion, so roleless queues and "all roles" views read the same.
+        let statistics = match team_position {
+            Some(position) => {
+                sqlx::query_as::<_, ChampionStatistic>(
+                    "SELECT patch, queue_id, champion_id, team_position, \
+                            MAX(champion_name) AS champion_name, SUM(games)::bigint AS games, \
+                            SUM(wins)::bigint AS wins, SUM(kills_sum)::bigint AS kills_sum, \
+                            SUM(deaths_sum)::bigint AS deaths_sum, \
+                            SUM(assists_sum)::bigint AS assists_sum, \
+                            SUM(damage_sum)::bigint AS damage_sum, \
+                            SUM(gold_sum)::bigint AS gold_sum \
+                     FROM champion_statistic \
+                     WHERE patch = $1 AND queue_id = $2 AND team_position = $3 \
+                       AND ($4 = '' OR platform = $4) \
+                       AND (cardinality($5::text[]) = 0 OR tier = ANY($5)) \
+                     GROUP BY patch, queue_id, champion_id, team_position \
+                     ORDER BY games DESC",
+                )
+                .bind(patch)
+                .bind(queue_id)
+                .bind(position)
+                .bind(platform)
+                .bind(tiers)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, ChampionStatistic>(
+                    "SELECT patch, queue_id, champion_id, ''::text AS team_position, \
+                            MAX(champion_name) AS champion_name, SUM(games)::bigint AS games, \
+                            SUM(wins)::bigint AS wins, SUM(kills_sum)::bigint AS kills_sum, \
+                            SUM(deaths_sum)::bigint AS deaths_sum, \
+                            SUM(assists_sum)::bigint AS assists_sum, \
+                            SUM(damage_sum)::bigint AS damage_sum, \
+                            SUM(gold_sum)::bigint AS gold_sum \
+                     FROM champion_statistic \
+                     WHERE patch = $1 AND queue_id = $2 \
+                       AND ($3 = '' OR platform = $3) \
+                       AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+                     GROUP BY patch, queue_id, champion_id \
+                     ORDER BY games DESC",
+                )
+                .bind(patch)
+                .bind(queue_id)
+                .bind(platform)
+                .bind(tiers)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+
+        Ok(statistics)
+    }
+
+    pub async fn champion_statistics_ranked(
+        &self,
+        patch: &str,
+        queue_id: i32,
+        platform: &str,
+        tiers: &[String],
+        team_position: Option<&str>,
         games_min: i64,
-    ) -> Result<Vec<ChampionStat>, StoreError> {
+    ) -> Result<Vec<ChampionStatistic>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
+        assert!(games_min >= 1, "games_min must be at least one");
 
-        let stats = sqlx::query_as::<_, ChampionStat>(
-            "SELECT patch, queue_id, champion_id, champion_name, games, wins, kills_sum, \
-                    deaths_sum, assists_sum, damage_sum, gold_sum \
-             FROM champion_stat \
-             WHERE patch = $1 AND queue_id = $2 AND games >= $3 \
-             ORDER BY (wins::float8 / games) DESC, games DESC",
-        )
-        .bind(patch)
-        .bind(queue_id)
-        .bind(games_min)
-        .fetch_all(&self.pool)
-        .await?;
+        let statistics = match team_position {
+            Some(position) => {
+                sqlx::query_as::<_, ChampionStatistic>(
+                    "SELECT patch, queue_id, champion_id, team_position, \
+                            MAX(champion_name) AS champion_name, SUM(games)::bigint AS games, \
+                            SUM(wins)::bigint AS wins, SUM(kills_sum)::bigint AS kills_sum, \
+                            SUM(deaths_sum)::bigint AS deaths_sum, \
+                            SUM(assists_sum)::bigint AS assists_sum, \
+                            SUM(damage_sum)::bigint AS damage_sum, \
+                            SUM(gold_sum)::bigint AS gold_sum \
+                     FROM champion_statistic \
+                     WHERE patch = $1 AND queue_id = $2 AND team_position = $3 \
+                       AND ($4 = '' OR platform = $4) \
+                       AND (cardinality($5::text[]) = 0 OR tier = ANY($5)) \
+                     GROUP BY patch, queue_id, champion_id, team_position \
+                     HAVING SUM(games) >= $6 \
+                     ORDER BY (SUM(wins)::float8 / SUM(games)) DESC, SUM(games) DESC",
+                )
+                .bind(patch)
+                .bind(queue_id)
+                .bind(position)
+                .bind(platform)
+                .bind(tiers)
+                .bind(games_min)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, ChampionStatistic>(
+                    "SELECT patch, queue_id, champion_id, ''::text AS team_position, \
+                            MAX(champion_name) AS champion_name, SUM(games)::bigint AS games, \
+                            SUM(wins)::bigint AS wins, SUM(kills_sum)::bigint AS kills_sum, \
+                            SUM(deaths_sum)::bigint AS deaths_sum, \
+                            SUM(assists_sum)::bigint AS assists_sum, \
+                            SUM(damage_sum)::bigint AS damage_sum, \
+                            SUM(gold_sum)::bigint AS gold_sum \
+                     FROM champion_statistic \
+                     WHERE patch = $1 AND queue_id = $2 \
+                       AND ($3 = '' OR platform = $3) \
+                       AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+                     GROUP BY patch, queue_id, champion_id \
+                     HAVING SUM(games) >= $5 \
+                     ORDER BY (SUM(wins)::float8 / SUM(games)) DESC, SUM(games) DESC",
+                )
+                .bind(patch)
+                .bind(queue_id)
+                .bind(platform)
+                .bind(tiers)
+                .bind(games_min)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
 
-        Ok(stats)
+        Ok(statistics)
     }
 
-    pub async fn queue_total(&self, patch: &str, queue_id: i32) -> Result<Option<i64>, StoreError> {
+    // Pick-rate denominators. `matches` is exact for the platform cut; the
+    // participant counts let a tier cut derive its match-equivalent as
+    // participants_segment * matches / participants, which is exact while
+    // every match in a queue seats the same number of players.
+    pub async fn segment_totals(
+        &self,
+        patch: &str,
+        queue_id: i32,
+        platform: &str,
+        tiers: &[String],
+    ) -> Result<SegmentTotals, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
 
-        let total = sqlx::query_scalar::<_, i64>(
-            "SELECT games FROM queue_totals WHERE patch = $1 AND queue_id = $2",
+        let totals = sqlx::query_as::<_, SegmentTotals>(
+            "SELECT \
+                 (SELECT COALESCE(SUM(games), 0) FROM queue_totals \
+                  WHERE patch = $1 AND queue_id = $2 \
+                    AND ($3 = '' OR platform = $3))::bigint AS matches, \
+                 (SELECT COALESCE(SUM(participants), 0) FROM participant_totals \
+                  WHERE patch = $1 AND queue_id = $2 \
+                    AND ($3 = '' OR platform = $3))::bigint AS participants, \
+                 (SELECT COALESCE(SUM(participants), 0) FROM participant_totals \
+                  WHERE patch = $1 AND queue_id = $2 \
+                    AND ($3 = '' OR platform = $3) \
+                    AND (cardinality($4::text[]) = 0 OR tier = ANY($4)))::bigint \
+                     AS participants_segment",
         )
         .bind(patch)
         .bind(queue_id)
-        .fetch_optional(&self.pool)
+        .bind(platform)
+        .bind(tiers)
+        .fetch_one(&self.pool)
         .await?;
 
-        Ok(total)
+        Ok(totals)
     }
 
     pub async fn queue_catalog(&self) -> Result<Vec<QueueCatalogEntry>, StoreError> {
@@ -409,8 +703,8 @@ impl Store {
         Ok(patches)
     }
 
-    pub async fn counts(&self) -> Result<CrawlStats, StoreError> {
-        let stats = sqlx::query_as::<_, CrawlStats>(
+    pub async fn counts(&self) -> Result<CrawlStatistics, StoreError> {
+        let statistics = sqlx::query_as::<_, CrawlStatistics>(
             "SELECT \
                  (SELECT COUNT(*) FROM account WHERE status <> 'done') AS accounts_pending, \
                  (SELECT COUNT(*) FROM account WHERE status = 'done') AS accounts_done, \
@@ -420,7 +714,7 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
 
-        Ok(stats)
+        Ok(statistics)
     }
 
     pub async fn champion_items(
@@ -428,21 +722,28 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
     ) -> Result<Vec<IdWinCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, IdWinCount>(
-            "SELECT item_id AS id, games, wins \
-             FROM item_stat \
+            "SELECT item_id AS id, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM item_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY item_id \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -455,21 +756,28 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
     ) -> Result<Vec<IdWinCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, IdWinCount>(
-            "SELECT perk_keystone AS id, games, wins \
-             FROM keystone_stat \
+            "SELECT perk_keystone AS id, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM keystone_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY perk_keystone \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -482,21 +790,28 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
     ) -> Result<Vec<SpellPairCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, SpellPairCount>(
-            "SELECT spell_a, spell_b, games, wins \
-             FROM spell_pair_stat \
+            "SELECT spell_a, spell_b, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM spell_pair_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY spell_a, spell_b \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -509,21 +824,29 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
     ) -> Result<Vec<StylePairCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, StylePairCount>(
-            "SELECT primary_style, sub_style, games, wins \
-             FROM rune_style_stat \
+            "SELECT primary_style, sub_style, SUM(games)::bigint AS games, \
+                    SUM(wins)::bigint AS wins \
+             FROM rune_style_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY primary_style, sub_style \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -536,21 +859,28 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
     ) -> Result<Vec<SkillOrderCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, SkillOrderCount>(
-            "SELECT skill_max_order, games, wins \
-             FROM skill_order_stat \
+            "SELECT skill_max_order, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM skill_order_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY skill_max_order \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -563,21 +893,28 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
-    ) -> Result<Vec<LabeledCount>, StoreError> {
+    ) -> Result<Vec<IdListCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
-        let rows = sqlx::query_as::<_, LabeledCount>(
-            "SELECT item_start AS label, games, wins \
-             FROM item_start_stat \
+        let rows = sqlx::query_as::<_, IdListCount>(
+            "SELECT item_start AS ids, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM item_start_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY item_start \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -590,21 +927,28 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
-    ) -> Result<Vec<LabeledCount>, StoreError> {
+    ) -> Result<Vec<IdListCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
-        let rows = sqlx::query_as::<_, LabeledCount>(
-            "SELECT item_core AS label, games, wins \
-             FROM item_core_stat \
+        let rows = sqlx::query_as::<_, IdListCount>(
+            "SELECT item_core AS ids, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM item_core_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY item_core \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -617,21 +961,28 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
     ) -> Result<Vec<IdWinCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, IdWinCount>(
-            "SELECT boots AS id, games, wins \
-             FROM boot_stat \
+            "SELECT boots AS id, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM boot_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY boots \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -644,21 +995,28 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
-    ) -> Result<Vec<LabeledCount>, StoreError> {
+    ) -> Result<Vec<IdListCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
-        let rows = sqlx::query_as::<_, LabeledCount>(
-            "SELECT skill_sequence AS label, games, wins \
-             FROM skill_sequence_stat \
+        let rows = sqlx::query_as::<_, IdListCount>(
+            "SELECT skill_sequence AS ids, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM skill_sequence_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY skill_sequence \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -671,24 +1029,29 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
-        games_min: i64,
-        limit: i64,
+        filter: PairFilter<'_>,
     ) -> Result<Vec<IdWinCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
-        assert!(limit > 0, "limit must be positive");
+        assert!(filter.limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, IdWinCount>(
-            "SELECT opponent_id AS id, games, wins \
-             FROM matchup_stat \
-             WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 AND games >= $4 \
+            "SELECT opponent_id AS id, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM matchup_statistic \
+             WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY opponent_id \
+             HAVING SUM(games) >= $6 \
              ORDER BY games DESC \
-             LIMIT $5",
+             LIMIT $7",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
-        .bind(games_min)
-        .bind(limit)
+        .bind(filter.tiers)
+        .bind(filter.team_position)
+        .bind(filter.games_min)
+        .bind(filter.limit)
         .fetch_all(&self.pool)
         .await?;
 
@@ -700,24 +1063,29 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
-        games_min: i64,
-        limit: i64,
+        filter: PairFilter<'_>,
     ) -> Result<Vec<IdWinCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
-        assert!(limit > 0, "limit must be positive");
+        assert!(filter.limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, IdWinCount>(
-            "SELECT ally_id AS id, games, wins \
-             FROM synergy_stat \
-             WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 AND games >= $4 \
+            "SELECT ally_id AS id, SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM synergy_statistic \
+             WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY ally_id \
+             HAVING SUM(games) >= $6 \
              ORDER BY games DESC \
-             LIMIT $5",
+             LIMIT $7",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
-        .bind(games_min)
-        .bind(limit)
+        .bind(filter.tiers)
+        .bind(filter.team_position)
+        .bind(filter.games_min)
+        .bind(filter.limit)
         .fetch_all(&self.pool)
         .await?;
 
@@ -729,22 +1097,31 @@ impl Store {
         patch: &str,
         queue_id: i32,
         champion_id: i32,
+        tiers: &[String],
+        team_position: &str,
         limit: i64,
     ) -> Result<Vec<RunePageCount>, StoreError> {
         assert!(!patch.is_empty(), "patch must not be empty");
         assert!(limit > 0, "limit must be positive");
 
         let rows = sqlx::query_as::<_, RunePageCount>(
-            "SELECT perk_primary_csv, perk_sub_csv, perk_shard_csv, perk_primary_style, \
-                    perk_sub_style, games, wins \
-             FROM rune_page_stat \
+            "SELECT perk_primary_ids, perk_sub_ids, perk_shard_ids, \
+                    MIN(perk_primary_style) AS perk_primary_style, \
+                    MIN(perk_sub_style) AS perk_sub_style, \
+                    SUM(games)::bigint AS games, SUM(wins)::bigint AS wins \
+             FROM rune_page_statistic \
              WHERE patch = $1 AND queue_id = $2 AND champion_id = $3 \
+               AND (cardinality($4::text[]) = 0 OR tier = ANY($4)) \
+               AND ($5 = '' OR team_position = $5) \
+             GROUP BY perk_primary_ids, perk_sub_ids, perk_shard_ids \
              ORDER BY games DESC \
-             LIMIT $4",
+             LIMIT $6",
         )
         .bind(patch)
         .bind(queue_id)
         .bind(champion_id)
+        .bind(tiers)
+        .bind(team_position)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -822,53 +1199,46 @@ impl Store {
         Ok(rows)
     }
 
-    pub async fn patches_fetched_since(
-        &self,
-        since: i64,
-    ) -> Result<Vec<(String, i64)>, StoreError> {
-        assert!(since > 0, "since must be positive");
-
-        let patches = sqlx::query_as::<_, (String, i64)>(
-            "SELECT patch, COUNT(*) FROM match_record WHERE fetched_at >= $1 GROUP BY patch",
-        )
-        .bind(since)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(patches)
-    }
-
-    pub async fn counts_estimated(&self) -> Result<CrawlStats, StoreError> {
-        let stats = sqlx::query_as::<_, CrawlStats>(
+    pub async fn counts_estimated(&self) -> Result<CrawlStatistics, StoreError> {
+        // Partitioned parents report zero reltuples; the estimate is the sum
+        // over their leaf partitions.
+        let statistics = sqlx::query_as::<_, CrawlStatistics>(
             "SELECT \
                  (SELECT COUNT(*) FROM account WHERE status = 'pending') AS accounts_pending, \
                  (SELECT COUNT(*) FROM account WHERE status = 'done') AS accounts_done, \
-                 (SELECT GREATEST(reltuples::bigint, 0) FROM pg_class \
-                  WHERE relname = 'match_record') AS matches_stored, \
-                 (SELECT GREATEST(reltuples::bigint, 0) FROM pg_class \
-                  WHERE relname = 'participant') AS participants_stored",
+                 (SELECT COALESCE(SUM(GREATEST(child.reltuples::bigint, 0)), 0) \
+                  FROM pg_class child \
+                  JOIN pg_inherits i ON i.inhrelid = child.oid \
+                  JOIN pg_class parent ON parent.oid = i.inhparent \
+                  WHERE parent.relname = 'match_record') AS matches_stored, \
+                 (SELECT COALESCE(SUM(GREATEST(child.reltuples::bigint, 0)), 0) \
+                  FROM pg_class child \
+                  JOIN pg_inherits i ON i.inhrelid = child.oid \
+                  JOIN pg_class parent ON parent.oid = i.inhparent \
+                  WHERE parent.relname = 'participant') AS participants_stored",
         )
         .fetch_one(&self.pool)
         .await?;
 
-        Ok(stats)
+        Ok(statistics)
     }
 
-    pub async fn player_champion_stats(
+    pub async fn player_champion_statistics(
         &self,
         puuid: &str,
         limit: i64,
-    ) -> Result<Vec<PlayerChampionStat>, StoreError> {
+    ) -> Result<Vec<PlayerChampionStatistic>, StoreError> {
         assert!(!puuid.is_empty(), "puuid must not be empty");
         assert!(limit > 0, "limit must be positive");
 
-        let rows = sqlx::query_as::<_, PlayerChampionStat>(
-            "SELECT champion_id, MAX(champion_name) AS champion_name, COUNT(*) AS games, \
-                    COUNT(*) FILTER (WHERE win) AS wins, SUM(kills)::bigint AS kills_sum, \
-                    SUM(deaths)::bigint AS deaths_sum, SUM(assists)::bigint AS assists_sum \
-             FROM participant \
-             WHERE puuid = $1 \
-             GROUP BY champion_id \
+        let rows = sqlx::query_as::<_, PlayerChampionStatistic>(
+            "SELECT p.champion_id, MAX(p.champion_name) AS champion_name, COUNT(*) AS games, \
+                    COUNT(*) FILTER (WHERE p.win) AS wins, SUM(p.kills)::bigint AS kills_sum, \
+                    SUM(p.deaths)::bigint AS deaths_sum, SUM(p.assists)::bigint AS assists_sum \
+             FROM participant p \
+             JOIN account a ON a.id = p.account_id \
+             WHERE a.puuid = $1 \
+             GROUP BY p.champion_id \
              ORDER BY games DESC \
              LIMIT $2",
         )
@@ -902,13 +1272,15 @@ impl Store {
         assert!(!match_id.is_empty(), "match id must not be empty");
 
         let rows = sqlx::query_as::<_, MatchParticipant>(
-            "SELECT puuid, champion_id, champion_name, team_id, win, kills, deaths, assists, \
-                    champion_level, gold_earned, damage_to_champions, item0, item1, item2, item3, \
-                    item4, item5, item6, summoner1_id, summoner2_id, perk_keystone, \
-                    perk_primary_style, perk_sub_style \
-             FROM participant \
-             WHERE match_id = $1 \
-             ORDER BY team_id, puuid",
+            "SELECT a.puuid, p.champion_id, p.champion_name, p.team_id, p.tier, p.win, \
+                    p.kills, p.deaths, p.assists, p.champion_level, p.gold_earned, \
+                    p.damage_to_champions, p.item0, p.item1, p.item2, p.item3, p.item4, \
+                    p.item5, p.item6, p.summoner1_id, p.summoner2_id, p.perk_keystone, \
+                    p.perk_primary_style, p.perk_sub_style \
+             FROM participant p \
+             JOIN account a ON a.id = p.account_id \
+             WHERE p.match_id = $1 \
+             ORDER BY p.team_id, a.puuid",
         )
         .bind(match_id)
         .fetch_all(&self.pool)
@@ -929,8 +1301,9 @@ impl Store {
             "SELECT p.match_id, p.patch, p.queue_id, p.champion_id, p.champion_name, p.win, \
                     p.kills, p.deaths, p.assists, m.game_creation \
              FROM participant p \
-             JOIN match_record m ON m.match_id = p.match_id \
-             WHERE p.puuid = $1 \
+             JOIN account a ON a.id = p.account_id \
+             JOIN match_record m ON m.match_id = p.match_id AND m.patch = p.patch \
+             WHERE a.puuid = $1 \
              ORDER BY m.game_creation DESC \
              LIMIT $2",
         )
@@ -941,6 +1314,81 @@ impl Store {
 
         Ok(rows)
     }
+
+    // The player-deletion recipe from the Riot data-handling policy: every
+    // row keyed by the player's surrogate id, then the account row itself.
+    // Match records are match-scoped, not player-scoped, and stay.
+    pub async fn delete_player_data(&self, puuid: &str) -> Result<u64, StoreError> {
+        assert!(!puuid.is_empty(), "puuid must not be empty");
+
+        let mut transaction = self.pool.begin().await?;
+
+        let account_id = sqlx::query_scalar::<_, i64>("SELECT id FROM account WHERE puuid = $1")
+            .bind(puuid)
+            .fetch_optional(&mut *transaction)
+            .await?;
+
+        let Some(account_id) = account_id else {
+            return Ok(0);
+        };
+
+        let mut deleted: u64 = 0;
+
+        let timelines = sqlx::query("DELETE FROM participant_timeline WHERE account_id = $1")
+            .bind(account_id)
+            .execute(&mut *transaction)
+            .await?;
+
+        deleted += timelines.rows_affected();
+
+        let participants = sqlx::query("DELETE FROM participant WHERE account_id = $1")
+            .bind(account_id)
+            .execute(&mut *transaction)
+            .await?;
+
+        deleted += participants.rows_affected();
+
+        let accounts = sqlx::query("DELETE FROM account WHERE id = $1")
+            .bind(account_id)
+            .execute(&mut *transaction)
+            .await?;
+
+        deleted += accounts.rows_affected();
+
+        transaction.commit().await?;
+
+        Ok(deleted)
+    }
+}
+
+// The partition suffix embeds the patch into an identifier, so the patch must
+// be exactly digits-dot-digits; anything else is a programmer error upstream
+// of the store (Patch::label produces the only accepted shape).
+fn patch_partition_suffix(patch: &str) -> String {
+    let Some((major, minor)) = patch.split_once('.') else {
+        unreachable!("patch must be major.minor, got {patch:?}");
+    };
+
+    assert!(!major.is_empty(), "patch major must not be empty");
+    assert!(!minor.is_empty(), "patch minor must not be empty");
+    assert!(
+        major.len() <= PATCH_COMPONENT_DIGITS_MAX,
+        "patch major too long"
+    );
+    assert!(
+        minor.len() <= PATCH_COMPONENT_DIGITS_MAX,
+        "patch minor too long"
+    );
+    assert!(
+        major.bytes().all(|byte| byte.is_ascii_digit()),
+        "patch major must be digits"
+    );
+    assert!(
+        minor.bytes().all(|byte| byte.is_ascii_digit()),
+        "patch minor must be digits"
+    );
+
+    format!("{major}_{minor}")
 }
 
 async fn insert_match(
@@ -971,8 +1419,40 @@ async fn insert_match(
     Ok(())
 }
 
+async fn upsert_accounts(
+    transaction: &mut Transaction,
+    puuids: &[String],
+    platform: &str,
+    priority: i32,
+    now: i64,
+) -> Result<(), StoreError> {
+    assert!(!puuids.is_empty(), "puuids must not be empty");
+    assert!(
+        puuids.len() <= PARTICIPANTS_PER_MATCH_MAX,
+        "too many puuids for one match"
+    );
+
+    sqlx::query(
+        "INSERT INTO account (puuid, platform, priority, status, discovered_at) \
+         SELECT puuid, $2, $3, 'pending', $4 FROM unnest($1::text[]) AS t(puuid) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(puuids)
+    .bind(platform)
+    .bind(priority)
+    .bind(now)
+    .execute(&mut **transaction)
+    .await?;
+
+    Ok(())
+}
+
+// Participant rows resolve their surrogate account id and the crawl-time tier
+// by joining the frontier rows upserted moments earlier in this transaction.
+// The tier freezes at insert so later rank changes never rewrite history.
 async fn insert_participants(
     transaction: &mut Transaction,
+    record: &MatchRecord,
     participants: &[ParticipantRecord],
 ) -> Result<(), StoreError> {
     assert!(!participants.is_empty(), "participants must not be empty");
@@ -982,18 +1462,16 @@ async fn insert_participants(
     );
 
     let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "INSERT INTO participant \
-         (match_id, puuid, patch, champion_name, team_position, queue_id, champion_id, team_id, \
-          kills, deaths, assists, champion_level, gold_earned, damage_to_champions, item0, item1, \
-          item2, item3, item4, item5, item6, summoner1_id, summoner2_id, perk_keystone, \
-          perk_primary_style, perk_sub_style, perk_primary_csv, perk_sub_csv, perk_shard_csv, \
-          win) ",
+        "WITH new_rows (puuid, champion_name, team_position, queue_id, champion_id, team_id, \
+                        kills, deaths, assists, champion_level, gold_earned, \
+                        damage_to_champions, item0, item1, item2, item3, item4, item5, item6, \
+                        summoner1_id, summoner2_id, perk_keystone, perk_primary_style, \
+                        perk_sub_style, win, perk_primary_ids, perk_sub_ids, perk_shard_ids) \
+         AS (",
     );
 
     builder.push_values(participants, |mut row, participant| {
-        row.push_bind(&participant.match_id)
-            .push_bind(&participant.puuid)
-            .push_bind(&participant.patch)
+        row.push_bind(&participant.puuid)
             .push_bind(&participant.champion_name)
             .push_bind(&participant.team_position)
             .push_bind(participant.queue_id)
@@ -1017,13 +1495,40 @@ async fn insert_participants(
             .push_bind(participant.perk_keystone)
             .push_bind(participant.perk_primary_style)
             .push_bind(participant.perk_sub_style)
-            .push_bind(&participant.perk_primary_csv)
-            .push_bind(&participant.perk_sub_csv)
-            .push_bind(&participant.perk_shard_csv)
-            .push_bind(participant.win);
+            .push_bind(participant.win)
+            .push_bind(&participant.perk_primary_ids)
+            .push_bind(&participant.perk_sub_ids)
+            .push_bind(&participant.perk_shard_ids);
     });
 
-    builder.push(" ON CONFLICT DO NOTHING");
+    builder.push(
+        ") INSERT INTO participant \
+           (match_id, patch, platform, tier, champion_name, team_position, account_id, \
+            fetched_at, queue_id, champion_id, team_id, kills, deaths, assists, \
+            champion_level, gold_earned, damage_to_champions, item0, item1, item2, item3, \
+            item4, item5, item6, summoner1_id, summoner2_id, perk_keystone, \
+            perk_primary_style, perk_sub_style, win, perk_primary_ids, perk_sub_ids, \
+            perk_shard_ids) \
+         SELECT ",
+    );
+
+    builder.push_bind(&record.match_id);
+    builder.push(", ");
+    builder.push_bind(&record.patch);
+    builder.push(", ");
+    builder.push_bind(&record.platform);
+    builder.push(", a.tier, n.champion_name, n.team_position, a.id, ");
+    builder.push_bind(record.fetched_at);
+    builder.push(
+        ", n.queue_id, n.champion_id, n.team_id, n.kills, n.deaths, n.assists, \
+         n.champion_level, n.gold_earned, n.damage_to_champions, n.item0, n.item1, n.item2, \
+         n.item3, n.item4, n.item5, n.item6, n.summoner1_id, n.summoner2_id, n.perk_keystone, \
+         n.perk_primary_style, n.perk_sub_style, n.win, n.perk_primary_ids, n.perk_sub_ids, \
+         n.perk_shard_ids \
+         FROM new_rows n \
+         JOIN account a ON a.puuid = n.puuid \
+         ON CONFLICT DO NOTHING",
+    );
 
     builder.build().execute(&mut **transaction).await?;
 
@@ -1033,6 +1538,7 @@ async fn insert_participants(
 async fn insert_timelines(
     transaction: &mut Transaction,
     records: &[ParticipantTimelineRecord],
+    now: i64,
 ) -> Result<(), StoreError> {
     assert!(!records.is_empty(), "timeline records must not be empty");
     assert!(
@@ -1041,9 +1547,10 @@ async fn insert_timelines(
     );
 
     let mut builder = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "INSERT INTO participant_timeline \
-         (match_id, puuid, patch, queue_id, champion_id, win, skill_order, skill_max_order, \
-          skill_sequence, item_order, item_start, item_core, boots) ",
+        "WITH new_rows (match_id, puuid, patch, queue_id, champion_id, team_position, \
+                        skill_max_order, boots, win, skill_order, skill_sequence, item_order, \
+                        item_start, item_core) \
+         AS (",
     );
 
     builder.push_values(records, |mut row, record| {
@@ -1052,17 +1559,36 @@ async fn insert_timelines(
             .push_bind(&record.patch)
             .push_bind(record.queue_id)
             .push_bind(record.champion_id)
+            .push_bind(&record.team_position)
+            .push_bind(&record.skill_max_order)
+            .push_bind(record.boots)
             .push_bind(record.win)
             .push_bind(&record.skill_order)
-            .push_bind(&record.skill_max_order)
             .push_bind(&record.skill_sequence)
             .push_bind(&record.item_order)
             .push_bind(&record.item_start)
-            .push_bind(&record.item_core)
-            .push_bind(record.boots);
+            .push_bind(&record.item_core);
     });
 
-    builder.push(" ON CONFLICT DO NOTHING");
+    // The join resolves surrogate ids and crawl-time tiers; every timeline
+    // puuid was upserted into account by store_match before the timeline
+    // fetch, so the inner join drops nothing.
+    builder.push(
+        ") INSERT INTO participant_timeline \
+           (match_id, patch, tier, team_position, skill_max_order, account_id, fetched_at, \
+            queue_id, champion_id, boots, win, skill_order, skill_sequence, item_order, \
+            item_start, item_core) \
+         SELECT n.match_id, n.patch, a.tier, n.team_position, n.skill_max_order, a.id, ",
+    );
+
+    builder.push_bind(now);
+    builder.push(
+        ", n.queue_id, n.champion_id, n.boots, n.win, n.skill_order, n.skill_sequence, \
+         n.item_order, n.item_start, n.item_core \
+         FROM new_rows n \
+         JOIN account a ON a.puuid = n.puuid \
+         ON CONFLICT DO NOTHING",
+    );
 
     builder.build().execute(&mut **transaction).await?;
 
@@ -1090,399 +1616,32 @@ async fn upsert_queue_catalog(
     Ok(())
 }
 
-async fn clear_rollups(
-    transaction: &mut Transaction,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let tables = [
-        "champion_stat",
-        "queue_totals",
-        "item_stat",
-        "keystone_stat",
-        "spell_pair_stat",
-        "rune_style_stat",
-        "rune_page_stat",
-        "skill_order_stat",
-        "item_start_stat",
-        "item_core_stat",
-        "boot_stat",
-        "skill_sequence_stat",
-        "matchup_stat",
-        "synergy_stat",
-    ];
+#[cfg(test)]
+mod tests {
+    use super::patch_partition_suffix;
 
-    for table in tables {
-        let sql = match patch {
-            Some(_) => format!("DELETE FROM {table} WHERE patch = $1"),
-            None => format!("DELETE FROM {table}"),
-        };
-
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-
-        if let Some(patch) = patch {
-            query = query.bind(patch);
-        }
-
-        query.execute(&mut **transaction).await?;
+    #[test]
+    fn patch_suffix_maps_dot_to_underscore() {
+        assert_eq!(patch_partition_suffix("15.14"), "15_14");
+        assert_eq!(patch_partition_suffix("15.9"), "15_9");
+        assert_eq!(patch_partition_suffix("2025.1"), "2025_1");
     }
 
-    Ok(())
-}
-
-async fn execute_rollup(
-    transaction: &mut Transaction,
-    sql: &str,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now);
-
-    if let Some(patch) = patch {
-        query = query.bind(patch);
+    #[test]
+    #[should_panic(expected = "patch major must be digits")]
+    fn patch_suffix_rejects_non_digits() {
+        let _ = patch_partition_suffix("15a.14");
     }
 
-    query.execute(&mut **transaction).await?;
+    #[test]
+    #[should_panic(expected = "patch major too long")]
+    fn patch_suffix_rejects_injection_shaped_input() {
+        let _ = patch_partition_suffix("evil'); DROP TABLE match_record; --.1");
+    }
 
-    Ok(())
-}
-
-async fn rebuild_champion_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "WHERE patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO champion_stat \
-         (patch, queue_id, champion_id, champion_name, games, wins, kills_sum, deaths_sum, \
-          assists_sum, damage_sum, gold_sum, computed_at) \
-         SELECT patch, queue_id, champion_id, MAX(champion_name), COUNT(*), \
-                COUNT(*) FILTER (WHERE win), SUM(kills)::bigint, SUM(deaths)::bigint, \
-                SUM(assists)::bigint, SUM(damage_to_champions)::bigint, \
-                SUM(gold_earned)::bigint, $1 \
-         FROM participant \
-         {filter}GROUP BY patch, queue_id, champion_id"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_queue_totals(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "WHERE patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO queue_totals (patch, queue_id, games, computed_at) \
-         SELECT patch, queue_id, COUNT(*), $1 FROM match_record \
-         {filter}GROUP BY patch, queue_id"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_item_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND p.patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO item_stat (patch, queue_id, champion_id, item_id, games, wins, computed_at) \
-         SELECT p.patch, p.queue_id, p.champion_id, v.item, COUNT(*), \
-                COUNT(*) FILTER (WHERE p.win), $1 \
-         FROM participant p, \
-              LATERAL (VALUES (p.item0), (p.item1), (p.item2), (p.item3), (p.item4), \
-                              (p.item5), (p.item6)) AS v(item) \
-         WHERE v.item <> 0 \
-         {filter}GROUP BY p.patch, p.queue_id, p.champion_id, v.item"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_keystone_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO keystone_stat \
-         (patch, queue_id, champion_id, perk_keystone, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, perk_keystone, COUNT(*), \
-                COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant \
-         WHERE perk_keystone <> 0 \
-         {filter}GROUP BY patch, queue_id, champion_id, perk_keystone"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_spell_pair_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO spell_pair_stat \
-         (patch, queue_id, champion_id, spell_a, spell_b, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, LEAST(summoner1_id, summoner2_id), \
-                GREATEST(summoner1_id, summoner2_id), COUNT(*), \
-                COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant \
-         WHERE summoner1_id <> 0 AND summoner2_id <> 0 \
-         {filter}GROUP BY patch, queue_id, champion_id, LEAST(summoner1_id, summoner2_id), \
-                  GREATEST(summoner1_id, summoner2_id)"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_rune_style_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO rune_style_stat \
-         (patch, queue_id, champion_id, primary_style, sub_style, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, perk_primary_style, perk_sub_style, COUNT(*), \
-                COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant \
-         WHERE perk_primary_style <> 0 \
-         {filter}GROUP BY patch, queue_id, champion_id, perk_primary_style, perk_sub_style"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_skill_order_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO skill_order_stat \
-         (patch, queue_id, champion_id, skill_max_order, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, skill_max_order, COUNT(*), \
-                COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant_timeline \
-         WHERE skill_max_order <> '' \
-         {filter}GROUP BY patch, queue_id, champion_id, skill_max_order"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_item_start_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO item_start_stat \
-         (patch, queue_id, champion_id, item_start, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, item_start, COUNT(*), \
-                COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant_timeline \
-         WHERE item_start <> '' \
-         {filter}GROUP BY patch, queue_id, champion_id, item_start"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_item_core_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO item_core_stat \
-         (patch, queue_id, champion_id, item_core, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, item_core, COUNT(*), \
-                COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant_timeline \
-         WHERE item_core <> '' \
-         {filter}GROUP BY patch, queue_id, champion_id, item_core"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_boot_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO boot_stat \
-         (patch, queue_id, champion_id, boots, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, boots, COUNT(*), \
-                COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant_timeline \
-         WHERE boots <> 0 \
-         {filter}GROUP BY patch, queue_id, champion_id, boots"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_skill_sequence_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO skill_sequence_stat \
-         (patch, queue_id, champion_id, skill_sequence, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, skill_sequence, COUNT(*), \
-                COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant_timeline \
-         WHERE skill_sequence <> '' \
-         {filter}GROUP BY patch, queue_id, champion_id, skill_sequence"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_rune_page_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "AND patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO rune_page_stat \
-         (patch, queue_id, champion_id, perk_primary_csv, perk_sub_csv, perk_shard_csv, \
-          perk_primary_style, perk_sub_style, games, wins, computed_at) \
-         SELECT patch, queue_id, champion_id, perk_primary_csv, perk_sub_csv, perk_shard_csv, \
-                MIN(perk_primary_style), MIN(perk_sub_style), \
-                COUNT(*), COUNT(*) FILTER (WHERE win), $1 \
-         FROM participant \
-         WHERE perk_primary_csv <> '' \
-         {filter}GROUP BY patch, queue_id, champion_id, perk_primary_csv, perk_sub_csv, \
-                  perk_shard_csv"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_matchup_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "WHERE a.patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO matchup_stat \
-         (patch, queue_id, champion_id, opponent_id, games, wins, computed_at) \
-         SELECT a.patch, a.queue_id, a.champion_id, b.champion_id, COUNT(*), \
-                COUNT(*) FILTER (WHERE a.win), $1 \
-         FROM participant a \
-         JOIN participant b ON b.match_id = a.match_id AND b.team_id <> a.team_id \
-         {filter}GROUP BY a.patch, a.queue_id, a.champion_id, b.champion_id"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
-}
-
-async fn rebuild_synergy_stat(
-    transaction: &mut Transaction,
-    now: i64,
-    patch: Option<&str>,
-) -> Result<(), StoreError> {
-    let filter = if patch.is_some() {
-        "WHERE a.patch = $2 "
-    } else {
-        ""
-    };
-
-    let sql = format!(
-        "INSERT INTO synergy_stat \
-         (patch, queue_id, champion_id, ally_id, games, wins, computed_at) \
-         SELECT a.patch, a.queue_id, a.champion_id, b.champion_id, COUNT(*), \
-                COUNT(*) FILTER (WHERE a.win), $1 \
-         FROM participant a \
-         JOIN participant b ON b.match_id = a.match_id AND b.team_id = a.team_id \
-                           AND b.puuid <> a.puuid \
-         {filter}GROUP BY a.patch, a.queue_id, a.champion_id, b.champion_id"
-    );
-
-    execute_rollup(transaction, &sql, now, patch).await
+    #[test]
+    #[should_panic(expected = "patch must be major.minor")]
+    fn patch_suffix_rejects_missing_dot() {
+        let _ = patch_partition_suffix("1514");
+    }
 }

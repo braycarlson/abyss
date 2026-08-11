@@ -72,8 +72,10 @@ async fn enqueue_list(
         .map(|entry| entry.puuid.clone())
         .collect();
 
+    // Ladder membership pins the tier for free; the crawler refreshes it on
+    // later visits through league-v4.
     let inserted = store
-        .enqueue_puuids(&puuids, platform.as_str(), priority, now)
+        .enqueue_puuids(&puuids, platform.as_str(), priority, &list.tier, now)
         .await?;
 
     Ok(inserted)

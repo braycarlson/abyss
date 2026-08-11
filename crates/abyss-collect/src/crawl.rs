@@ -3,7 +3,8 @@ use std::sync::Arc;
 use abyss_core::{CrawlConfig, Patch, Platform, RegionalGroup, now_ms};
 use abyss_static::Names;
 use abyss_store::{
-    MatchRecord, PARTICIPANTS_PER_MATCH_MAX, ParticipantRecord, ParticipantTimelineRecord, Store,
+    AccountClaim, MatchRecord, PARTICIPANTS_PER_MATCH_MAX, ParticipantRecord,
+    ParticipantTimelineRecord, Store,
 };
 use rift::RiotApi;
 use rift::endpoints::MatchV5GetMatchIdsByPuuidQuery;
@@ -32,6 +33,12 @@ const PUUID_BRIEF_CHARS: usize = 8;
 const SKILL_SEQUENCE_LENGTH_MAX: usize = 6;
 const ITEM_START_LENGTH_MAX: usize = 3;
 const ITEM_CORE_LENGTH_MAX: usize = 3;
+
+// Rank moves slowly relative to the crawl; refreshing once a day per account
+// keeps the tier dimension honest at one extra request per account visit.
+const TIER_REFRESH_MS: i64 = 24 * 3_600_000;
+
+const QUEUE_RANKED_SOLO: &str = "RANKED_SOLO_5x5";
 
 pub struct Crawler {
     api: Arc<RiotApi>,
@@ -292,7 +299,7 @@ impl Crawler {
 
             let platform = Platform::parse(&claim.platform)?;
 
-            self.process_account(group, platform, &claim.puuid).await?;
+            self.process_account(group, platform, &claim).await?;
         }
 
         Ok(true)
@@ -302,9 +309,15 @@ impl Crawler {
         &self,
         group: RegionalGroup,
         platform: Platform,
-        puuid: &str,
+        claim: &AccountClaim,
     ) -> Result<(), CollectError> {
+        let puuid = claim.puuid.as_str();
+
         assert!(!puuid.is_empty(), "puuid must not be empty");
+
+        if self.config.fetch_rank && tier_stale(claim, now_ms()) {
+            self.refresh_account_tier(platform, puuid).await?;
+        }
 
         let route = group.regional_route();
 
@@ -329,6 +342,37 @@ impl Crawler {
         }
 
         self.store.mark_account_done(puuid, now_ms()).await?;
+
+        Ok(())
+    }
+
+    // A rank fetch failure is an operating error and never blocks the crawl;
+    // the account keeps its stale tier and the next visit retries.
+    async fn refresh_account_tier(
+        &self,
+        platform: Platform,
+        puuid: &str,
+    ) -> Result<(), CollectError> {
+        assert!(!puuid.is_empty(), "puuid must not be empty");
+
+        let route = platform.platform_route();
+
+        let entries = match self
+            .api
+            .league_v4_get_league_entries_by_puuid(route, puuid)
+            .await
+        {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(error = %error, puuid = puuid_brief(puuid), "rank fetch failed");
+
+                return Ok(());
+            }
+        };
+
+        let tier = solo_tier(&entries);
+
+        self.store.set_account_tier(puuid, tier, now_ms()).await?;
 
         Ok(())
     }
@@ -408,24 +452,19 @@ impl Crawler {
         let raw_json = String::from_utf8(Vec::from(raw_body))?;
         let record = build_match_record(match_id, platform, patch, &match_dto, raw_json);
         let participants = build_participants(match_id, patch, &match_dto)?;
+        let priority = self.config.priority_of(platform);
 
-        self.store.store_match(&record, &participants).await?;
+        // store_match also enqueues every participant into the frontier, so
+        // the breadth-first expansion rides the same transaction that the
+        // participant rows use to resolve their account ids.
+        self.store
+            .store_match(&record, &participants, priority)
+            .await?;
 
         if self.config.fetch_timeline {
             self.fetch_timeline(route, patch, match_id, &match_dto)
                 .await?;
         }
-
-        let priority = self.config.priority_of(platform);
-
-        self.store
-            .enqueue_puuids(
-                &match_dto.metadata.participants,
-                platform.as_str(),
-                priority,
-                now_ms(),
-            )
-            .await?;
 
         Ok(())
     }
@@ -448,10 +487,29 @@ impl Crawler {
             return Ok(());
         }
 
-        self.store.store_timeline(&records).await?;
+        self.store.store_timeline(&records, now_ms()).await?;
 
         Ok(())
     }
+}
+
+fn tier_stale(claim: &AccountClaim, now: i64) -> bool {
+    match claim.tier_fetched_at {
+        Some(fetched_at) => now.saturating_sub(fetched_at) >= TIER_REFRESH_MS,
+        None => true,
+    }
+}
+
+// Solo queue is the rank that build sites segment by; accounts ranked only
+// in other queues stay unranked for aggregation.
+fn solo_tier(entries: &[rift::models::league_v4::LeagueEntryDto]) -> &str {
+    for entry in entries {
+        if entry.queue_type == QUEUE_RANKED_SOLO {
+            return entry.tier.as_deref().unwrap_or("");
+        }
+    }
+
+    ""
 }
 
 fn active_groups(regions: &[Platform]) -> Vec<RegionalGroup> {
@@ -599,7 +657,7 @@ fn participant_record(
     );
 
     let (perk_keystone, perk_primary_style, perk_sub_style) = perk_ids(&participant.perks);
-    let (perk_primary_csv, perk_sub_csv, perk_shard_csv) = perk_csvs(&participant.perks);
+    let (perk_primary_ids, perk_sub_ids, perk_shard_ids) = perk_id_lists(&participant.perks);
 
     ParticipantRecord {
         match_id: match_id.to_string(),
@@ -629,9 +687,9 @@ fn participant_record(
         perk_keystone,
         perk_primary_style,
         perk_sub_style,
-        perk_primary_csv,
-        perk_sub_csv,
-        perk_shard_csv,
+        perk_primary_ids,
+        perk_sub_ids,
+        perk_shard_ids,
     }
 }
 
@@ -648,32 +706,31 @@ fn perk_ids(perks: &PerksDto) -> (i32, i32, i32) {
     (keystone, primary_style, sub_style)
 }
 
-fn perk_csvs(perks: &PerksDto) -> (String, String, String) {
+fn perk_id_lists(perks: &PerksDto) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
     let primary = perks
         .styles
         .first()
-        .map_or_else(String::new, style_selection_csv);
+        .map_or_else(Vec::new, style_selection_ids);
     let sub = perks
         .styles
         .get(1)
-        .map_or_else(String::new, style_selection_csv);
+        .map_or_else(Vec::new, style_selection_ids);
 
-    let shards = format!(
-        "{},{},{}",
-        perks.stat_perks.offense, perks.stat_perks.flex, perks.stat_perks.defense,
-    );
+    let shards = vec![
+        perks.stat_perks.offense,
+        perks.stat_perks.flex,
+        perks.stat_perks.defense,
+    ];
 
     (primary, sub, shards)
 }
 
-fn style_selection_csv(style: &rift::models::match_v5::PerkStyleDto) -> String {
-    let perks: Vec<i32> = style
+fn style_selection_ids(style: &rift::models::match_v5::PerkStyleDto) -> Vec<i32> {
+    style
         .selections
         .iter()
         .map(|selection| selection.perk)
-        .collect();
-
-    join_ids(&perks)
+        .collect()
 }
 
 async fn load_classifier(config: &CrawlConfig) -> Option<Arc<Names>> {
@@ -722,11 +779,12 @@ fn build_timeline_records(
                 patch: patch_label.clone(),
                 queue_id,
                 champion_id: participant.champion_id,
+                team_position: participant.team_position.clone(),
                 win: participant.win,
-                skill_order: join_ids(&raw.skills),
+                skill_order: raw.skills.clone(),
                 skill_max_order: skill_priority(&raw.skills),
                 skill_sequence: skill_sequence_key(&raw.skills),
-                item_order: join_ids(&raw.items),
+                item_order: raw.items.clone(),
                 item_start: item_start_key(&raw.items),
                 item_core: item_core_key(&raw.items, names),
                 boots: boots_of(&raw.items, names),
@@ -735,27 +793,23 @@ fn build_timeline_records(
         .collect()
 }
 
-fn join_ids(ids: &[i32]) -> String {
-    ids.iter().map(i32::to_string).collect::<Vec<_>>().join(",")
-}
-
-fn skill_sequence_key(skills: &[i32]) -> String {
+fn skill_sequence_key(skills: &[i32]) -> Vec<i32> {
     let take = skills.len().min(SKILL_SEQUENCE_LENGTH_MAX);
 
-    join_ids(&skills[..take])
+    skills[..take].to_vec()
 }
 
-fn item_start_key(items: &[i32]) -> String {
+fn item_start_key(items: &[i32]) -> Vec<i32> {
     let mut start: Vec<i32> = items.iter().take(ITEM_START_LENGTH_MAX).copied().collect();
 
     start.sort_unstable();
 
-    join_ids(&start)
+    start
 }
 
-fn item_core_key(items: &[i32], names: Option<&Names>) -> String {
+fn item_core_key(items: &[i32], names: Option<&Names>) -> Vec<i32> {
     let Some(names) = names else {
-        return String::new();
+        return Vec::new();
     };
 
     let mut core: Vec<i32> = Vec::new();
@@ -770,7 +824,7 @@ fn item_core_key(items: &[i32], names: Option<&Names>) -> String {
         }
     }
 
-    join_ids(&core)
+    core
 }
 
 fn boots_of(items: &[i32], names: Option<&Names>) -> i32 {
