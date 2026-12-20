@@ -92,7 +92,6 @@ dependencies = [
 name = "abyss-store"
 version = "0.1.0"
 dependencies = [
- "abyss-core",
  "serde",
  "sqlx",
  "thiserror",

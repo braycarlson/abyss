@@ -510,8 +510,7 @@ fn build_match_record(
     assert!(!match_id.is_empty(), "match id must not be empty");
     assert!(!raw_json.is_empty(), "raw json must not be empty");
 
-    let mutators =
-        dto.info.game_mode_mutators.as_ref().map(|values| values.join(",")).unwrap_or_default();
+    let mutators = dto.info.game_mode_mutators.as_ref().map_or_default(|values| values.join(","));
 
     MatchRecord {
         match_id: match_id.to_string(),
