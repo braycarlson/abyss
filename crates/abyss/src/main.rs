@@ -110,10 +110,8 @@ fn build_api() -> anyhow::Result<RiotApi> {
     // The collector shares one application quota with abyss-serve's riot id
     // resolution; capping crawl usage below the ceiling leaves headroom so
     // player lookups and refreshes are not starved into 429 waits.
-    config.limiter_settings = LimiterSettings {
-        usage_permille: CRAWL_USAGE_PERMILLE,
-        ..LimiterSettings::default()
-    };
+    config.limiter_settings =
+        LimiterSettings { usage_permille: CRAWL_USAGE_PERMILLE, ..LimiterSettings::default() };
 
     let api = RiotApi::new(config)?;
 
@@ -186,17 +184,11 @@ async fn cmd_run() -> anyhow::Result<()> {
         shutdown_rx.clone(),
     ));
 
-    let aggregate_handle = tokio::spawn(aggregate_loop(
-        store.clone(),
-        Arc::clone(&crawl_config),
-        shutdown_rx.clone(),
-    ));
+    let aggregate_handle =
+        tokio::spawn(aggregate_loop(store.clone(), Arc::clone(&crawl_config), shutdown_rx.clone()));
 
-    let revisit_handle = tokio::spawn(revisit_loop(
-        store.clone(),
-        Arc::clone(&crawl_config),
-        shutdown_rx.clone(),
-    ));
+    let revisit_handle =
+        tokio::spawn(revisit_loop(store.clone(), Arc::clone(&crawl_config), shutdown_rx.clone()));
 
     let crawler = Crawler::new(Arc::clone(&api), store, Arc::clone(&crawl_config));
 
@@ -291,10 +283,7 @@ async fn revisit_loop(
         let ttl_ms = i64::from(crawl_config.revisit_after_hours) * 3_600_000;
         let cutoff = now_ms() - ttl_ms;
 
-        match store
-            .revisit_accounts(cutoff, i64::from(crawl_config.revisit_batch))
-            .await
-        {
+        match store.revisit_accounts(cutoff, i64::from(crawl_config.revisit_batch)).await {
             Ok(0) => {}
             Ok(requeued) => tracing::info!(requeued, "revisit requeued stale accounts"),
             Err(error) => tracing::error!(error = %error, "revisit failed"),
@@ -333,11 +322,7 @@ async fn cmd_aggregate() -> anyhow::Result<()> {
 
     let counts = store.counts().await?;
 
-    tracing::info!(
-        ?counts,
-        patch = patch.as_deref().unwrap_or("all"),
-        "aggregate complete"
-    );
+    tracing::info!(?counts, patch = patch.as_deref().unwrap_or("all"), "aggregate complete");
 
     Ok(())
 }

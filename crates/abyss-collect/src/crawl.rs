@@ -3,8 +3,12 @@ use std::sync::Arc;
 use abyss_core::{CrawlConfig, Patch, Platform, RegionalGroup, now_ms};
 use abyss_static::Names;
 use abyss_store::{
-    AccountClaim, MatchRecord, PARTICIPANTS_PER_MATCH_MAX, ParticipantRecord,
-    ParticipantTimelineRecord, Store,
+    AccountClaim,
+    MatchRecord,
+    PARTICIPANTS_PER_MATCH_MAX,
+    ParticipantRecord,
+    ParticipantTimelineRecord,
+    Store,
 };
 use rift::RiotApi;
 use rift::endpoints::MatchV5GetMatchIdsByPuuidQuery;
@@ -51,17 +55,9 @@ impl Crawler {
     #[must_use]
     pub fn new(api: Arc<RiotApi>, store: Store, config: Arc<CrawlConfig>) -> Crawler {
         assert!(!config.regions.is_empty(), "no regions configured to crawl");
-        assert!(
-            config.workers_per_route >= 1,
-            "workers_per_route must be positive"
-        );
+        assert!(config.workers_per_route >= 1, "workers_per_route must be positive");
 
-        Crawler {
-            api,
-            store,
-            config,
-            names: None,
-        }
+        Crawler { api, store, config, names: None }
     }
 
     pub async fn run(self, shutdown: watch::Receiver<bool>) -> Result<(), CollectError> {
@@ -159,10 +155,7 @@ impl Crawler {
     ) -> Result<(), CollectError> {
         let cutoff = now_ms() - RECOVER_GRACE_MS;
 
-        let stale = self
-            .store
-            .stale_pending_matches(cutoff, RECOVER_MATCHES_MAX)
-            .await?;
+        let stale = self.store.stale_pending_matches(cutoff, RECOVER_MATCHES_MAX).await?;
 
         if stale.is_empty() {
             return Ok(());
@@ -196,10 +189,8 @@ impl Crawler {
             // so the row stays 'pending' for the recovery sweep.
             CollectError::Store(_) => Err(error),
             CollectError::Riot(ref riot) if riot.is_retriable() => {
-                let skipped = self
-                    .store
-                    .mark_match_retry(match_id, MATCH_FETCH_ATTEMPTS_MAX)
-                    .await?;
+                let skipped =
+                    self.store.mark_match_retry(match_id, MATCH_FETCH_ATTEMPTS_MAX).await?;
 
                 if skipped {
                     tracing::warn!(error = %error, match_id, "match fetch retries exhausted");
@@ -227,10 +218,8 @@ impl Crawler {
     ) -> Result<(), CollectError> {
         assert!(!platforms.is_empty(), "worker requires platforms");
 
-        let names = platforms
-            .iter()
-            .map(|platform| platform.as_str().to_string())
-            .collect::<Vec<String>>();
+        let names =
+            platforms.iter().map(|platform| platform.as_str().to_string()).collect::<Vec<String>>();
 
         let mut idle: u32 = 0;
         let mut failures: u32 = 0;
@@ -283,10 +272,7 @@ impl Crawler {
         names: &[String],
         shutdown: &watch::Receiver<bool>,
     ) -> Result<bool, CollectError> {
-        let claims = self
-            .store
-            .claim_accounts(names, CLAIM_BATCH, now_ms())
-            .await?;
+        let claims = self.store.claim_accounts(names, CLAIM_BATCH, now_ms()).await?;
 
         if claims.is_empty() {
             return Ok(false);
@@ -330,10 +316,7 @@ impl Crawler {
             }
         };
 
-        let new_ids = self
-            .store
-            .mark_matches_seen(&match_ids, platform.as_str(), now_ms())
-            .await?;
+        let new_ids = self.store.mark_matches_seen(&match_ids, platform.as_str(), now_ms()).await?;
 
         for match_id in new_ids {
             if let Err(error) = self.fetch_match(route, platform, &match_id).await {
@@ -357,11 +340,7 @@ impl Crawler {
 
         let route = platform.platform_route();
 
-        let entries = match self
-            .api
-            .league_v4_get_league_entries_by_puuid(route, puuid)
-            .await
-        {
+        let entries = match self.api.league_v4_get_league_entries_by_puuid(route, puuid).await {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(error = %error, puuid = puuid_brief(puuid), "rank fetch failed");
@@ -392,10 +371,7 @@ impl Crawler {
                 ..Default::default()
             };
 
-            let ids = self
-                .api
-                .match_v5_match_ids_all(route, puuid, &query, ids_max)
-                .await?;
+            let ids = self.api.match_v5_match_ids_all(route, puuid, &query, ids_max).await?;
 
             return Ok(ids);
         }
@@ -409,10 +385,7 @@ impl Crawler {
                 ..Default::default()
             };
 
-            let ids = self
-                .api
-                .match_v5_match_ids_all(route, puuid, &query, ids_max)
-                .await?;
+            let ids = self.api.match_v5_match_ids_all(route, puuid, &query, ids_max).await?;
 
             collected.extend(ids);
         }
@@ -457,13 +430,10 @@ impl Crawler {
         // store_match also enqueues every participant into the frontier, so
         // the breadth-first expansion rides the same transaction that the
         // participant rows use to resolve their account ids.
-        self.store
-            .store_match(&record, &participants, priority)
-            .await?;
+        self.store.store_match(&record, &participants, priority).await?;
 
         if self.config.fetch_timeline {
-            self.fetch_timeline(route, patch, match_id, &match_dto)
-                .await?;
+            self.fetch_timeline(route, patch, match_id, &match_dto).await?;
         }
 
         Ok(())
@@ -527,11 +497,7 @@ fn active_groups(regions: &[Platform]) -> Vec<RegionalGroup> {
 }
 
 fn platforms_in_group(regions: &[Platform], group: RegionalGroup) -> Vec<Platform> {
-    regions
-        .iter()
-        .copied()
-        .filter(|platform| platform.regional_group() == group)
-        .collect()
+    regions.iter().copied().filter(|platform| platform.regional_group() == group).collect()
 }
 
 fn build_match_record(
@@ -544,12 +510,8 @@ fn build_match_record(
     assert!(!match_id.is_empty(), "match id must not be empty");
     assert!(!raw_json.is_empty(), "raw json must not be empty");
 
-    let mutators = dto
-        .info
-        .game_mode_mutators
-        .as_ref()
-        .map(|values| values.join(","))
-        .unwrap_or_default();
+    let mutators =
+        dto.info.game_mode_mutators.as_ref().map(|values| values.join(",")).unwrap_or_default();
 
     MatchRecord {
         match_id: match_id.to_string(),
@@ -593,14 +555,8 @@ fn build_participants(
         .map(|participant| participant_record(match_id, &patch_label, queue_id, participant))
         .collect();
 
-    assert!(
-        !participants.is_empty(),
-        "participant bounds already checked"
-    );
-    assert!(
-        participants.len() <= PARTICIPANTS_PER_MATCH_MAX,
-        "participant bounds already checked"
-    );
+    assert!(!participants.is_empty(), "participant bounds already checked");
+    assert!(participants.len() <= PARTICIPANTS_PER_MATCH_MAX, "participant bounds already checked");
 
     Ok(participants)
 }
@@ -620,10 +576,7 @@ fn participants_invalid_reason(count: usize) -> Option<&'static str> {
 #[cold]
 #[inline(never)]
 fn match_invalid(match_id: &str, reason: &'static str) -> CollectError {
-    CollectError::MatchInvalid {
-        match_id: match_id.to_string(),
-        reason,
-    }
+    CollectError::MatchInvalid { match_id: match_id.to_string(), reason }
 }
 
 fn worker_backoff_ms(failures: u32) -> u64 {
@@ -636,10 +589,7 @@ fn worker_backoff_ms(failures: u32) -> u64 {
 }
 
 fn puuid_brief(puuid: &str) -> &str {
-    let end = puuid
-        .char_indices()
-        .nth(PUUID_BRIEF_CHARS)
-        .map_or(puuid.len(), |(index, _)| index);
+    let end = puuid.char_indices().nth(PUUID_BRIEF_CHARS).map_or(puuid.len(), |(index, _)| index);
 
     &puuid[..end]
 }
@@ -651,10 +601,7 @@ fn participant_record(
     participant: &ParticipantDto,
 ) -> ParticipantRecord {
     assert!(!match_id.is_empty(), "match id must not be empty");
-    assert!(
-        !participant.puuid.is_empty(),
-        "participant puuid must not be empty"
-    );
+    assert!(!participant.puuid.is_empty(), "participant puuid must not be empty");
 
     let (perk_keystone, perk_primary_style, perk_sub_style) = perk_ids(&participant.perks);
     let (perk_primary_ids, perk_sub_ids, perk_shard_ids) = perk_id_lists(&participant.perks);
@@ -707,30 +654,16 @@ fn perk_ids(perks: &PerksDto) -> (i32, i32, i32) {
 }
 
 fn perk_id_lists(perks: &PerksDto) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
-    let primary = perks
-        .styles
-        .first()
-        .map_or_else(Vec::new, style_selection_ids);
-    let sub = perks
-        .styles
-        .get(1)
-        .map_or_else(Vec::new, style_selection_ids);
+    let primary = perks.styles.first().map_or_else(Vec::new, style_selection_ids);
+    let sub = perks.styles.get(1).map_or_else(Vec::new, style_selection_ids);
 
-    let shards = vec![
-        perks.stat_perks.offense,
-        perks.stat_perks.flex,
-        perks.stat_perks.defense,
-    ];
+    let shards = vec![perks.stat_perks.offense, perks.stat_perks.flex, perks.stat_perks.defense];
 
     (primary, sub, shards)
 }
 
 fn style_selection_ids(style: &rift::models::match_v5::PerkStyleDto) -> Vec<i32> {
-    style
-        .selections
-        .iter()
-        .map(|selection| selection.perk)
-        .collect()
+    style.selections.iter().map(|selection| selection.perk).collect()
 }
 
 async fn load_classifier(config: &CrawlConfig) -> Option<Arc<Names>> {
@@ -740,10 +673,7 @@ async fn load_classifier(config: &CrawlConfig) -> Option<Arc<Names>> {
 
     match Names::load().await {
         Ok(names) => {
-            tracing::info!(
-                patch = names.patch(),
-                "loaded static data for build classification"
-            );
+            tracing::info!(patch = names.patch(), "loaded static data for build classification");
 
             Some(Arc::new(names))
         }
@@ -844,8 +774,11 @@ fn boots_of(items: &[i32], names: Option<&Names>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        PARTICIPANTS_PER_MATCH_MAX, WORKER_BACKOFF_MS_MAX, participants_invalid_reason,
-        puuid_brief, worker_backoff_ms,
+        PARTICIPANTS_PER_MATCH_MAX,
+        WORKER_BACKOFF_MS_MAX,
+        participants_invalid_reason,
+        puuid_brief,
+        worker_backoff_ms,
     };
 
     #[test]

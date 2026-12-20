@@ -36,16 +36,10 @@ impl CrawlConfig {
     pub fn priority_of(&self, platform: Platform) -> i32 {
         let count = self.regions.len();
 
-        debug_assert!(
-            count <= Platform::ALL.len(),
-            "more regions than platforms exist"
-        );
+        debug_assert!(count <= Platform::ALL.len(), "more regions than platforms exist");
 
-        let index = self
-            .regions
-            .iter()
-            .position(|&candidate| candidate == platform)
-            .unwrap_or(count);
+        let index =
+            self.regions.iter().position(|&candidate| candidate == platform).unwrap_or(count);
 
         debug_assert!(index <= count, "position must fall within the region list");
 
@@ -84,13 +78,11 @@ pub struct SeedTarget {
 
 impl SeedTarget {
     pub fn parse(text: &str) -> Result<SeedTarget, Error> {
-        let (identity, platform_text) = text
-            .rsplit_once('@')
-            .ok_or_else(|| Error::InvalidSeedTarget(text.to_string()))?;
+        let (identity, platform_text) =
+            text.rsplit_once('@').ok_or_else(|| Error::InvalidSeedTarget(text.to_string()))?;
 
-        let (game_name, tag_line) = identity
-            .split_once('#')
-            .ok_or_else(|| Error::InvalidSeedTarget(text.to_string()))?;
+        let (game_name, tag_line) =
+            identity.split_once('#').ok_or_else(|| Error::InvalidSeedTarget(text.to_string()))?;
 
         if game_name.is_empty() || tag_line.is_empty() {
             return Err(Error::InvalidSeedTarget(text.to_string()));

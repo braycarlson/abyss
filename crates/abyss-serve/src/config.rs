@@ -55,29 +55,21 @@ pub fn api_config() -> anyhow::Result<abyss_api::ApiConfig> {
         env_u32("ABYSS_RATE_LIMIT_PER_MINUTE", RATE_LIMIT_PER_MINUTE_DEFAULT)?
             .clamp(1, RATE_LIMIT_PER_MINUTE_MAX);
 
-    let dragon_rate_limit_per_minute = env_u32(
-        "ABYSS_DRAGON_RATE_LIMIT_PER_MINUTE",
-        DRAGON_RATE_LIMIT_PER_MINUTE_DEFAULT,
-    )?
-    .clamp(1, RATE_LIMIT_PER_MINUTE_MAX);
+    let dragon_rate_limit_per_minute =
+        env_u32("ABYSS_DRAGON_RATE_LIMIT_PER_MINUTE", DRAGON_RATE_LIMIT_PER_MINUTE_DEFAULT)?
+            .clamp(1, RATE_LIMIT_PER_MINUTE_MAX);
 
-    let riot_rate_limit_per_minute = env_u32(
-        "ABYSS_RIOT_RATE_LIMIT_PER_MINUTE",
-        RIOT_RATE_LIMIT_PER_MINUTE_DEFAULT,
-    )?
-    .clamp(1, RATE_LIMIT_PER_MINUTE_MAX);
+    let riot_rate_limit_per_minute =
+        env_u32("ABYSS_RIOT_RATE_LIMIT_PER_MINUTE", RIOT_RATE_LIMIT_PER_MINUTE_DEFAULT)?
+            .clamp(1, RATE_LIMIT_PER_MINUTE_MAX);
 
-    let concurrent_requests_max = env_u32(
-        "ABYSS_CONCURRENT_REQUESTS_MAX",
-        CONCURRENT_REQUESTS_MAX_DEFAULT,
-    )?
-    .clamp(1, CONCURRENT_REQUESTS_MAX_LIMIT);
+    let concurrent_requests_max =
+        env_u32("ABYSS_CONCURRENT_REQUESTS_MAX", CONCURRENT_REQUESTS_MAX_DEFAULT)?
+            .clamp(1, CONCURRENT_REQUESTS_MAX_LIMIT);
 
-    let dragon_cache_bytes_max = env_u64(
-        "ABYSS_DRAGON_CACHE_BYTES_MAX",
-        DRAGON_CACHE_BYTES_MAX_DEFAULT,
-    )?
-    .max(DRAGON_CACHE_BYTES_MAX_MIN);
+    let dragon_cache_bytes_max =
+        env_u64("ABYSS_DRAGON_CACHE_BYTES_MAX", DRAGON_CACHE_BYTES_MAX_DEFAULT)?
+            .max(DRAGON_CACHE_BYTES_MAX_MIN);
 
     let trusted_proxy = env_bool("ABYSS_TRUSTED_PROXY", false)?;
 
@@ -106,10 +98,7 @@ pub fn api_config() -> anyhow::Result<abyss_api::ApiConfig> {
 fn env_u32(key: &str, default: u32) -> anyhow::Result<u32> {
     match env::var(key) {
         Ok(value) if !value.trim().is_empty() => {
-            let parsed = value
-                .trim()
-                .parse::<u32>()
-                .with_context(|| format!("invalid {key}"))?;
+            let parsed = value.trim().parse::<u32>().with_context(|| format!("invalid {key}"))?;
 
             Ok(parsed)
         }
@@ -120,10 +109,7 @@ fn env_u32(key: &str, default: u32) -> anyhow::Result<u32> {
 fn env_u64(key: &str, default: u64) -> anyhow::Result<u64> {
     match env::var(key) {
         Ok(value) if !value.trim().is_empty() => {
-            let parsed = value
-                .trim()
-                .parse::<u64>()
-                .with_context(|| format!("invalid {key}"))?;
+            let parsed = value.trim().parse::<u64>().with_context(|| format!("invalid {key}"))?;
 
             Ok(parsed)
         }

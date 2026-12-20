@@ -6,10 +6,25 @@ use sqlx::postgres::PgPoolOptions;
 
 use crate::error::StoreError;
 use crate::models::{
-    AccountClaim, ChampionStatistic, CrawlStatistics, IdListCount, IdWinCount, MatchMeta,
-    MatchParticipant, MatchPending, MatchRecord, ParticipantRecord, ParticipantTimelineRecord,
-    PlayerChampionStatistic, PlayerMatch, QueueCatalogEntry, RunePageCount, SegmentTotals,
-    SkillOrderCount, SpellPairCount, StylePairCount,
+    AccountClaim,
+    ChampionStatistic,
+    CrawlStatistics,
+    IdListCount,
+    IdWinCount,
+    MatchMeta,
+    MatchParticipant,
+    MatchPending,
+    MatchRecord,
+    ParticipantRecord,
+    ParticipantTimelineRecord,
+    PlayerChampionStatistic,
+    PlayerMatch,
+    QueueCatalogEntry,
+    RunePageCount,
+    SegmentTotals,
+    SkillOrderCount,
+    SpellPairCount,
+    StylePairCount,
 };
 use crate::rollup;
 
@@ -47,15 +62,9 @@ impl Store {
     pub async fn connect(url: &str) -> Result<Store, StoreError> {
         assert!(!url.is_empty(), "database url must not be empty");
 
-        let pool = PgPoolOptions::new()
-            .max_connections(CONNECTIONS_MAX)
-            .connect(url)
-            .await?;
+        let pool = PgPoolOptions::new().max_connections(CONNECTIONS_MAX).connect(url).await?;
 
-        Ok(Store {
-            pool,
-            partitions: Arc::new(Mutex::new(HashSet::new())),
-        })
+        Ok(Store { pool, partitions: Arc::new(Mutex::new(HashSet::new())) })
     }
 
     pub async fn connect_and_migrate(url: &str) -> Result<Store, StoreError> {
@@ -124,10 +133,7 @@ impl Store {
         now: i64,
     ) -> Result<u64, StoreError> {
         assert!(!platform.is_empty(), "platform must not be empty");
-        assert!(
-            puuids.len() <= BATCH_TOTAL_MAX,
-            "too many puuids in one enqueue"
-        );
+        assert!(puuids.len() <= BATCH_TOTAL_MAX, "too many puuids in one enqueue");
 
         let mut inserted: u64 = 0;
 
@@ -220,10 +226,7 @@ impl Store {
         now: i64,
     ) -> Result<Vec<String>, StoreError> {
         assert!(!platform.is_empty(), "platform must not be empty");
-        assert!(
-            match_ids.len() <= BATCH_TOTAL_MAX,
-            "too many match ids in one batch"
-        );
+        assert!(match_ids.len() <= BATCH_TOTAL_MAX, "too many match ids in one batch");
 
         let mut new_ids: Vec<String> = Vec::with_capacity(match_ids.len());
 
@@ -312,9 +315,7 @@ impl Store {
                  PARTITION OF {table} FOR VALUES IN ('{patch}')"
             );
 
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .execute(&mut *transaction)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut *transaction).await?;
         }
 
         transaction.commit().await?;
@@ -348,10 +349,8 @@ impl Store {
         insert_match(&mut transaction, record).await?;
 
         if !participants.is_empty() {
-            let puuids: Vec<String> = participants
-                .iter()
-                .map(|participant| participant.puuid.clone())
-                .collect();
+            let puuids: Vec<String> =
+                participants.iter().map(|participant| participant.puuid.clone()).collect();
 
             upsert_accounts(
                 &mut transaction,
@@ -1371,22 +1370,10 @@ fn patch_partition_suffix(patch: &str) -> String {
 
     assert!(!major.is_empty(), "patch major must not be empty");
     assert!(!minor.is_empty(), "patch minor must not be empty");
-    assert!(
-        major.len() <= PATCH_COMPONENT_DIGITS_MAX,
-        "patch major too long"
-    );
-    assert!(
-        minor.len() <= PATCH_COMPONENT_DIGITS_MAX,
-        "patch minor too long"
-    );
-    assert!(
-        major.bytes().all(|byte| byte.is_ascii_digit()),
-        "patch major must be digits"
-    );
-    assert!(
-        minor.bytes().all(|byte| byte.is_ascii_digit()),
-        "patch minor must be digits"
-    );
+    assert!(major.len() <= PATCH_COMPONENT_DIGITS_MAX, "patch major too long");
+    assert!(minor.len() <= PATCH_COMPONENT_DIGITS_MAX, "patch minor too long");
+    assert!(major.bytes().all(|byte| byte.is_ascii_digit()), "patch major must be digits");
+    assert!(minor.bytes().all(|byte| byte.is_ascii_digit()), "patch minor must be digits");
 
     format!("{major}_{minor}")
 }
@@ -1427,10 +1414,7 @@ async fn upsert_accounts(
     now: i64,
 ) -> Result<(), StoreError> {
     assert!(!puuids.is_empty(), "puuids must not be empty");
-    assert!(
-        puuids.len() <= PARTICIPANTS_PER_MATCH_MAX,
-        "too many puuids for one match"
-    );
+    assert!(puuids.len() <= PARTICIPANTS_PER_MATCH_MAX, "too many puuids for one match");
 
     sqlx::query(
         "INSERT INTO account (puuid, platform, priority, status, discovered_at) \

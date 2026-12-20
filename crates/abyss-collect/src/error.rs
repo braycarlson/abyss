@@ -16,8 +16,5 @@ pub enum CollectError {
     BodyEncoding(#[from] std::string::FromUtf8Error),
 
     #[error("invalid match {match_id}: {reason}")]
-    MatchInvalid {
-        match_id: String,
-        reason: &'static str,
-    },
+    MatchInvalid { match_id: String, reason: &'static str },
 }

@@ -48,8 +48,10 @@ missing_panics_doc = "allow"
 
 [profile.release]
 codegen-units = 1
+debug-assertions = true
 lto = "fat"
 opt-level = 3
+overflow-checks = true
 panic = "abort"
 strip = "symbols"
 

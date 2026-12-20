@@ -88,16 +88,10 @@ pub fn skill_priority(skills: &[i32]) -> String {
     let mut order: Vec<usize> = (0..3).filter(|&position| counts[position] > 0).collect();
 
     order.sort_by(|&left, &right| {
-        counts[right]
-            .cmp(&counts[left])
-            .then(first_seen[left].cmp(&first_seen[right]))
+        counts[right].cmp(&counts[left]).then(first_seen[left].cmp(&first_seen[right]))
     });
 
-    order
-        .iter()
-        .map(|&position| SKILL_LETTERS[position])
-        .collect::<Vec<_>>()
-        .join(">")
+    order.iter().map(|&position| SKILL_LETTERS[position]).collect::<Vec<_>>().join(">")
 }
 
 #[cfg(test)]

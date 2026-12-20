@@ -1,9 +1,15 @@
 use std::env;
 
 use abyss_core::config::{
-    AGGREGATE_INTERVAL_MINUTES_MAX, CLAIM_TTL_MINUTES_MAX, CLAIM_TTL_MINUTES_MIN,
-    IDS_PER_ACCOUNT_MAX, RECOVER_INTERVAL_MINUTES_MAX, RESEED_INTERVAL_HOURS_MAX,
-    REVISIT_AFTER_HOURS_MAX, REVISIT_BATCH_MAX, WORKERS_PER_ROUTE_MAX,
+    AGGREGATE_INTERVAL_MINUTES_MAX,
+    CLAIM_TTL_MINUTES_MAX,
+    CLAIM_TTL_MINUTES_MIN,
+    IDS_PER_ACCOUNT_MAX,
+    RECOVER_INTERVAL_MINUTES_MAX,
+    RESEED_INTERVAL_HOURS_MAX,
+    REVISIT_AFTER_HOURS_MAX,
+    REVISIT_BATCH_MAX,
+    WORKERS_PER_ROUTE_MAX,
 };
 use abyss_core::{CrawlConfig, Patch, Platform, SeedTarget};
 use anyhow::{Context, anyhow};
@@ -43,11 +49,9 @@ pub fn crawl_config() -> anyhow::Result<CrawlConfig> {
     let reseed_interval_hours = env_u32("ABYSS_RESEED_HOURS", RESEED_INTERVAL_HOURS_DEFAULT)?
         .clamp(1, RESEED_INTERVAL_HOURS_MAX);
 
-    let aggregate_interval_minutes = env_u32(
-        "ABYSS_AGGREGATE_MINUTES",
-        AGGREGATE_INTERVAL_MINUTES_DEFAULT,
-    )?
-    .clamp(1, AGGREGATE_INTERVAL_MINUTES_MAX);
+    let aggregate_interval_minutes =
+        env_u32("ABYSS_AGGREGATE_MINUTES", AGGREGATE_INTERVAL_MINUTES_DEFAULT)?
+            .clamp(1, AGGREGATE_INTERVAL_MINUTES_MAX);
 
     let revisit_after_hours = env_u32("ABYSS_REVISIT_HOURS", REVISIT_AFTER_HOURS_DEFAULT)?
         .clamp(1, REVISIT_AFTER_HOURS_MAX);
@@ -135,9 +139,7 @@ fn queues() -> anyhow::Result<Vec<u16>> {
             continue;
         }
 
-        let queue = token
-            .parse::<u16>()
-            .with_context(|| format!("invalid queue id: {token}"))?;
+        let queue = token.parse::<u16>().with_context(|| format!("invalid queue id: {token}"))?;
 
         queues.push(queue);
     }
@@ -155,10 +157,7 @@ fn patch_floor() -> anyhow::Result<Option<Patch>> {
 fn since_unix() -> anyhow::Result<Option<i64>> {
     match env::var("ABYSS_SINCE_UNIX") {
         Ok(value) if !value.trim().is_empty() => {
-            let seconds = value
-                .trim()
-                .parse::<i64>()
-                .context("invalid ABYSS_SINCE_UNIX")?;
+            let seconds = value.trim().parse::<i64>().context("invalid ABYSS_SINCE_UNIX")?;
 
             Ok(Some(seconds))
         }
@@ -189,10 +188,7 @@ pub fn seed_targets() -> anyhow::Result<Vec<SeedTarget>> {
 fn env_u32(key: &str, default: u32) -> anyhow::Result<u32> {
     match env::var(key) {
         Ok(value) if !value.trim().is_empty() => {
-            let parsed = value
-                .trim()
-                .parse::<u32>()
-                .with_context(|| format!("invalid {key}"))?;
+            let parsed = value.trim().parse::<u32>().with_context(|| format!("invalid {key}"))?;
 
             Ok(parsed)
         }

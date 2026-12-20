@@ -38,17 +38,11 @@ async fn seed_platform(
     let priority = config.priority_of(platform);
     let now = now_ms();
 
-    let challenger = api
-        .league_v4_get_challenger_league(route, QUEUE_RANKED_SOLO)
-        .await?;
+    let challenger = api.league_v4_get_challenger_league(route, QUEUE_RANKED_SOLO).await?;
 
-    let grandmaster = api
-        .league_v4_get_grandmaster_league(route, QUEUE_RANKED_SOLO)
-        .await?;
+    let grandmaster = api.league_v4_get_grandmaster_league(route, QUEUE_RANKED_SOLO).await?;
 
-    let master = api
-        .league_v4_get_master_league(route, QUEUE_RANKED_SOLO)
-        .await?;
+    let master = api.league_v4_get_master_league(route, QUEUE_RANKED_SOLO).await?;
 
     let mut seeded: u64 = 0;
 
@@ -66,17 +60,12 @@ async fn enqueue_list(
     priority: i32,
     now: i64,
 ) -> Result<u64, CollectError> {
-    let puuids: Vec<String> = list
-        .entries
-        .iter()
-        .map(|entry| entry.puuid.clone())
-        .collect();
+    let puuids: Vec<String> = list.entries.iter().map(|entry| entry.puuid.clone()).collect();
 
     // Ladder membership pins the tier for free; the crawler refreshes it on
     // later visits through league-v4.
-    let inserted = store
-        .enqueue_puuids(&puuids, platform.as_str(), priority, &list.tier, now)
-        .await?;
+    let inserted =
+        store.enqueue_puuids(&puuids, platform.as_str(), priority, &list.tier, now).await?;
 
     Ok(inserted)
 }
@@ -90,20 +79,13 @@ pub async fn seed_targets(
     let mut seeded: u64 = 0;
 
     for target in targets {
-        assert!(
-            !target.game_name.is_empty(),
-            "seed target game name must not be empty"
-        );
-        assert!(
-            !target.tag_line.is_empty(),
-            "seed target tag line must not be empty"
-        );
+        assert!(!target.game_name.is_empty(), "seed target game name must not be empty");
+        assert!(!target.tag_line.is_empty(), "seed target tag line must not be empty");
 
         let route = target.platform.regional_group().regional_route();
 
-        let account = api
-            .account_v1_get_by_riot_id(route, &target.game_name, &target.tag_line)
-            .await?;
+        let account =
+            api.account_v1_get_by_riot_id(route, &target.game_name, &target.tag_line).await?;
 
         let Some(account) = account else {
             tracing::warn!(
@@ -116,12 +98,7 @@ pub async fn seed_targets(
         };
 
         let inserted = store
-            .enqueue_account(
-                &account.puuid,
-                target.platform.as_str(),
-                SEED_PRIORITY_MANUAL,
-                now,
-            )
+            .enqueue_account(&account.puuid, target.platform.as_str(), SEED_PRIORITY_MANUAL, now)
             .await?;
 
         if inserted {

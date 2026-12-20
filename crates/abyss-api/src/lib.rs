@@ -9,9 +9,23 @@ use std::sync::atomic::AtomicU64;
 use abyss_core::{Platform, QUEUE_ARAM, now_ms};
 use abyss_static::Names;
 use abyss_store::{
-    ChampionStatistic, CrawlStatistics, IdListCount, IdWinCount, MatchMeta, MatchParticipant,
-    PairFilter, PlayerChampionStatistic, PlayerMatch, QueueCatalogEntry, RunePageCount,
-    SegmentTotals, SkillOrderCount, SpellPairCount, Store, StoreError, StylePairCount,
+    ChampionStatistic,
+    CrawlStatistics,
+    IdListCount,
+    IdWinCount,
+    MatchMeta,
+    MatchParticipant,
+    PairFilter,
+    PlayerChampionStatistic,
+    PlayerMatch,
+    QueueCatalogEntry,
+    RunePageCount,
+    SegmentTotals,
+    SkillOrderCount,
+    SpellPairCount,
+    Store,
+    StoreError,
+    StylePairCount,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -75,11 +89,7 @@ pub async fn serve(
     let dragon_cache_bytes = Arc::new(AtomicU64::new(cache_bytes));
 
     let http = reqwest::Client::builder()
-        .user_agent(concat!(
-            env!("CARGO_PKG_NAME"),
-            "/",
-            env!("CARGO_PKG_VERSION")
-        ))
+        .user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(std::io::Error::other)?;
@@ -103,12 +113,9 @@ pub async fn serve(
 
     tracing::info!(address = %addr, cache_bytes, "serving");
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 fn router(state: AppState) -> Router {
@@ -122,28 +129,16 @@ fn router(state: AppState) -> Router {
         .route("/tier", get(tier_list))
         .route("/champions/{champion_id}/build", get(champion_build))
         .route("/champions/{champion_id}/matchups", get(champion_matchups))
-        .route(
-            "/champions/{champion_id}/synergies",
-            get(champion_synergies),
-        )
+        .route("/champions/{champion_id}/synergies", get(champion_synergies))
         .route("/players/by-riot-id/{name}/{tag}", get(player_by_riot_id))
-        .route(
-            "/players/by-riot-id/{name}/{tag}/refresh",
-            post(player_refresh),
-        )
+        .route("/players/by-riot-id/{name}/{tag}/refresh", post(player_refresh))
         .route("/players/{puuid}/champions", get(player_champions))
         .route("/players/{puuid}/matches", get(player_matches))
         .route("/matches/{match_id}", get(match_detail))
         .route("/dragon/ddragon/{*path}", get(dragon::ddragon))
         .route("/dragon/cdragon/{*path}", get(dragon::cdragon))
-        .route(
-            "/dragon/csquare/{champion_id}",
-            get(dragon::champion_square),
-        )
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            middleware::guard,
-        ))
+        .route("/dragon/csquare/{champion_id}", get(dragon::champion_square))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), middleware::guard))
         .layer(axum::extract::DefaultBodyLimit::max(BODY_BYTES_MAX))
         .with_state(state)
 }
@@ -268,10 +263,7 @@ fn parse_tier(raw: Option<String>) -> Result<Vec<String>, ApiError> {
     if let Some(floor) = normalized.strip_suffix("_PLUS")
         && let Some(index) = TIERS.iter().position(|&tier| tier == floor)
     {
-        let bucket = TIERS[index..]
-            .iter()
-            .map(|&tier| tier.to_string())
-            .collect();
+        let bucket = TIERS[index..].iter().map(|&tier| tier.to_string()).collect();
 
         return Ok(bucket);
     }
@@ -341,19 +333,14 @@ async fn champions_list(
     };
 
     let (champions, totals) = tokio::join!(
-        state
-            .store
-            .champion_statistics(&patch, queue, &region, &tiers, role.as_deref()),
+        state.store.champion_statistics(&patch, queue, &region, &tiers, role.as_deref()),
         state.store.segment_totals(&patch, queue, &region, &tiers),
     );
 
     let champions = champions?;
     let matches_total = matches_equivalent(&totals?, !tiers.is_empty());
 
-    let rows = champions
-        .iter()
-        .map(|entry| to_row(entry, matches_total))
-        .collect();
+    let rows = champions.iter().map(|entry| to_row(entry, matches_total)).collect();
 
     Ok(Json(rows))
 }
@@ -389,10 +376,7 @@ async fn tier_list(
     let champions = champions?;
     let matches_total = matches_equivalent(&totals?, !tiers.is_empty());
 
-    let rows = champions
-        .iter()
-        .map(|entry| to_row(entry, matches_total))
-        .collect();
+    let rows = champions.iter().map(|entry| to_row(entry, matches_total)).collect();
 
     Ok(Json(rows))
 }
@@ -519,9 +503,7 @@ async fn champion_build(
     Query(query): Query<BuildQuery>,
 ) -> Result<Json<ChampionBuild>, ApiError> {
     if champion_id <= 0 {
-        return Err(ApiError::BadRequest(
-            "champion id must be positive".to_string(),
-        ));
+        return Err(ApiError::BadRequest("champion id must be positive".to_string()));
     }
 
     let queue = query.queue.unwrap_or(i32::from(QUEUE_ARAM));
@@ -537,36 +519,24 @@ async fn champion_build(
     // pool under concurrent load; each read is an indexed rollup lookup.
     let db = &state.store;
 
-    let items = db
-        .champion_items(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let keystones = db
-        .champion_keystones(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let spells = db
-        .champion_spell_pairs(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let runes = db
-        .champion_rune_styles(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let pages = db
-        .champion_rune_pages(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let skills = db
-        .champion_skill_orders(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let sequences = db
-        .champion_skill_sequences(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let starts = db
-        .champion_item_starts(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let cores = db
-        .champion_item_cores(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
-    let boots = db
-        .champion_boots(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT)
-        .await?;
+    let items = db.champion_items(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let keystones =
+        db.champion_keystones(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let spells =
+        db.champion_spell_pairs(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let runes =
+        db.champion_rune_styles(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let pages =
+        db.champion_rune_pages(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let skills =
+        db.champion_skill_orders(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let sequences =
+        db.champion_skill_sequences(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let starts =
+        db.champion_item_starts(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let cores =
+        db.champion_item_cores(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
+    let boots = db.champion_boots(&patch, queue, champion_id, &tiers, &role, BUILD_LIMIT).await?;
 
     let build = ChampionBuild {
         champion_id,
@@ -632,35 +602,22 @@ async fn champion_matchups(
     Query(query): Query<PairQuery>,
 ) -> Result<Json<Vec<PairRow>>, ApiError> {
     if champion_id <= 0 {
-        return Err(ApiError::BadRequest(
-            "champion id must be positive".to_string(),
-        ));
+        return Err(ApiError::BadRequest("champion id must be positive".to_string()));
     }
 
     let queue = query.queue.unwrap_or(i32::from(QUEUE_ARAM));
     let role = parse_role(query.role)?.unwrap_or_default();
     let tiers = parse_tier(query.tier)?;
     let games_min = query.games_min.unwrap_or(MATCHUP_GAMES_MIN).max(1);
-    let limit = query
-        .limit
-        .unwrap_or(MATCHUP_LIMIT_DEFAULT)
-        .clamp(1, MATCHUP_LIMIT_MAX);
+    let limit = query.limit.unwrap_or(MATCHUP_LIMIT_DEFAULT).clamp(1, MATCHUP_LIMIT_MAX);
 
     let Some(patch) = resolve_patch(&state.store, query.patch).await? else {
         return Ok(Json(Vec::new()));
     };
 
-    let filter = PairFilter {
-        tiers: &tiers,
-        team_position: &role,
-        games_min,
-        limit,
-    };
+    let filter = PairFilter { tiers: &tiers, team_position: &role, games_min, limit };
 
-    let rows = state
-        .store
-        .champion_matchups(&patch, queue, champion_id, filter)
-        .await?;
+    let rows = state.store.champion_matchups(&patch, queue, champion_id, filter).await?;
 
     Ok(Json(map_pairs(&rows, state.names.as_deref())))
 }
@@ -671,35 +628,22 @@ async fn champion_synergies(
     Query(query): Query<PairQuery>,
 ) -> Result<Json<Vec<PairRow>>, ApiError> {
     if champion_id <= 0 {
-        return Err(ApiError::BadRequest(
-            "champion id must be positive".to_string(),
-        ));
+        return Err(ApiError::BadRequest("champion id must be positive".to_string()));
     }
 
     let queue = query.queue.unwrap_or(i32::from(QUEUE_ARAM));
     let role = parse_role(query.role)?.unwrap_or_default();
     let tiers = parse_tier(query.tier)?;
     let games_min = query.games_min.unwrap_or(MATCHUP_GAMES_MIN).max(1);
-    let limit = query
-        .limit
-        .unwrap_or(MATCHUP_LIMIT_DEFAULT)
-        .clamp(1, MATCHUP_LIMIT_MAX);
+    let limit = query.limit.unwrap_or(MATCHUP_LIMIT_DEFAULT).clamp(1, MATCHUP_LIMIT_MAX);
 
     let Some(patch) = resolve_patch(&state.store, query.patch).await? else {
         return Ok(Json(Vec::new()));
     };
 
-    let filter = PairFilter {
-        tiers: &tiers,
-        team_position: &role,
-        games_min,
-        limit,
-    };
+    let filter = PairFilter { tiers: &tiers, team_position: &role, games_min, limit };
 
-    let rows = state
-        .store
-        .champion_synergies(&patch, queue, champion_id, filter)
-        .await?;
+    let rows = state.store.champion_synergies(&patch, queue, champion_id, filter).await?;
 
     Ok(Json(map_pairs(&rows, state.names.as_deref())))
 }
@@ -728,15 +672,11 @@ async fn player_refresh(
     Query(query): Query<RiotIdQuery>,
 ) -> Result<Json<RefreshResponse>, ApiError> {
     if name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "riot id name must not be empty".to_string(),
-        ));
+        return Err(ApiError::BadRequest("riot id name must not be empty".to_string()));
     }
 
     if tag.is_empty() {
-        return Err(ApiError::BadRequest(
-            "riot id tag must not be empty".to_string(),
-        ));
+        return Err(ApiError::BadRequest("riot id tag must not be empty".to_string()));
     }
 
     let Some(riot) = state.riot.as_deref() else {
@@ -758,18 +698,10 @@ async fn player_refresh(
 
     let queued = state
         .store
-        .requeue_account(
-            &account.puuid,
-            platform.as_str(),
-            REFRESH_PRIORITY,
-            now_ms(),
-        )
+        .requeue_account(&account.puuid, platform.as_str(), REFRESH_PRIORITY, now_ms())
         .await?;
 
-    let response = RefreshResponse {
-        puuid: account.puuid,
-        queued,
-    };
+    let response = RefreshResponse { puuid: account.puuid, queued };
 
     Ok(Json(response))
 }
@@ -785,10 +717,7 @@ async fn service_statistics(
 ) -> Result<Json<ServiceStatistics>, ApiError> {
     let (counts, patches) = tokio::join!(state.store.counts_estimated(), state.store.patches());
 
-    let body = ServiceStatistics {
-        counts: counts?,
-        patches: patches?,
-    };
+    let body = ServiceStatistics { counts: counts?, patches: patches? };
 
     Ok(Json(body))
 }
@@ -816,10 +745,7 @@ async fn player_champions(
     Query(query): Query<LimitQuery>,
 ) -> Result<Json<Vec<PlayerChampionRow>>, ApiError> {
     let limit = clamp_limit(query.limit);
-    let champions = state
-        .store
-        .player_champion_statistics(&puuid, limit)
-        .await?;
+    let champions = state.store.player_champion_statistics(&puuid, limit).await?;
 
     let rows = champions.iter().map(player_row).collect();
 
@@ -849,9 +775,7 @@ async fn match_detail(
     Path(match_id): Path<String>,
 ) -> Result<Json<MatchDetail>, ApiError> {
     if match_id.is_empty() {
-        return Err(ApiError::BadRequest(
-            "match id must not be empty".to_string(),
-        ));
+        return Err(ApiError::BadRequest("match id must not be empty".to_string()));
     }
 
     let Some(meta) = state.store.match_meta(&match_id).await? else {
@@ -869,15 +793,11 @@ async fn player_by_riot_id(
     Query(query): Query<RiotIdQuery>,
 ) -> Result<Json<PlayerProfile>, ApiError> {
     if name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "riot id name must not be empty".to_string(),
-        ));
+        return Err(ApiError::BadRequest("riot id name must not be empty".to_string()));
     }
 
     if tag.is_empty() {
-        return Err(ApiError::BadRequest(
-            "riot id tag must not be empty".to_string(),
-        ));
+        return Err(ApiError::BadRequest("riot id tag must not be empty".to_string()));
     }
 
     let Some(riot) = state.riot.as_deref() else {
@@ -898,10 +818,7 @@ async fn player_by_riot_id(
     };
 
     let limit = clamp_limit(query.limit);
-    let champions = state
-        .store
-        .player_champion_statistics(&account.puuid, limit)
-        .await?;
+    let champions = state.store.player_champion_statistics(&account.puuid, limit).await?;
     let matches = state.store.player_matches(&account.puuid, limit).await?;
 
     let profile = PlayerProfile {
@@ -914,15 +831,11 @@ async fn player_by_riot_id(
 }
 
 fn clamp_limit(limit: Option<i64>) -> i64 {
-    limit
-        .unwrap_or(PLAYER_LIMIT_DEFAULT)
-        .clamp(1, PLAYER_LIMIT_MAX)
+    limit.unwrap_or(PLAYER_LIMIT_DEFAULT).clamp(1, PLAYER_LIMIT_MAX)
 }
 
 fn champion_name(names: Option<&Names>, champion_id: i32) -> Option<String> {
-    names
-        .and_then(|resolver| resolver.champion(champion_id))
-        .map(str::to_string)
+    names.and_then(|resolver| resolver.champion(champion_id)).map(str::to_string)
 }
 
 fn map_builds(
@@ -933,9 +846,7 @@ fn map_builds(
     rows.iter()
         .map(|row| BuildEntry {
             id: row.id,
-            name: names
-                .and_then(|resolver| lookup(resolver, row.id))
-                .map(str::to_string),
+            name: names.and_then(|resolver| lookup(resolver, row.id)).map(str::to_string),
             games: row.games,
             wins: row.wins,
             win_rate: win_rate(row.wins, row.games),
@@ -962,9 +873,7 @@ fn build_items(
     ids.iter()
         .map(|&id| BuildItem {
             id,
-            name: names
-                .and_then(|resolver| lookup(resolver, id))
-                .map(str::to_string),
+            name: names.and_then(|resolver| lookup(resolver, id)).map(str::to_string),
         })
         .collect()
 }
@@ -1046,9 +955,7 @@ fn map_runes(rows: &[StylePairCount], names: Option<&Names>) -> Vec<RuneStyleEnt
                 .and_then(|resolver| resolver.rune(row.primary_style))
                 .map(str::to_string),
             sub_style: row.sub_style,
-            sub_name: names
-                .and_then(|resolver| resolver.rune(row.sub_style))
-                .map(str::to_string),
+            sub_name: names.and_then(|resolver| resolver.rune(row.sub_style)).map(str::to_string),
             games: row.games,
             wins: row.wins,
             win_rate: win_rate(row.wins, row.games),
@@ -1106,11 +1013,7 @@ fn to_row(stat: &ChampionStatistic, matches_total: f64) -> ChampionRow {
     let games = stat.games.max(1) as f64;
     let deaths = stat.deaths_sum.max(1) as f64;
 
-    let pick_rate = if matches_total > 0.0 {
-        stat.games as f64 / matches_total
-    } else {
-        0.0
-    };
+    let pick_rate = if matches_total > 0.0 { stat.games as f64 / matches_total } else { 0.0 };
 
     ChampionRow {
         champion_id: stat.champion_id,
@@ -1156,10 +1059,7 @@ impl IntoResponse for ApiError {
             ApiError::Store(error) => {
                 tracing::error!(error = %error, "store request failed");
 
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal error".to_string(),
-                )
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
             }
             ApiError::Riot(error) => {
                 tracing::error!(error = %error, "riot request failed");

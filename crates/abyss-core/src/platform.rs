@@ -12,12 +12,8 @@ pub enum RegionalGroup {
 }
 
 impl RegionalGroup {
-    pub const ALL: [RegionalGroup; 4] = [
-        RegionalGroup::Americas,
-        RegionalGroup::Asia,
-        RegionalGroup::Europe,
-        RegionalGroup::Sea,
-    ];
+    pub const ALL: [RegionalGroup; 4] =
+        [RegionalGroup::Americas, RegionalGroup::Asia, RegionalGroup::Europe, RegionalGroup::Sea];
 
     #[must_use]
     pub fn regional_route(self) -> RegionalRoute {
@@ -195,10 +191,7 @@ mod tests {
 
     #[test]
     fn from_match_id_reads_prefix() {
-        assert_eq!(
-            Platform::from_match_id("NA1_1234567890"),
-            Some(Platform::Na1)
-        );
+        assert_eq!(Platform::from_match_id("NA1_1234567890"), Some(Platform::Na1));
         assert_eq!(Platform::from_match_id("KR_98765"), Some(Platform::Kr));
         assert_eq!(Platform::from_match_id("garbage"), None);
     }

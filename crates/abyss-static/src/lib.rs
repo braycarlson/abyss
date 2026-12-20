@@ -45,16 +45,7 @@ impl Names {
             .ok_or_else(|| StaticError::InvalidVersion(version.clone()))?
             .label();
 
-        Ok(Names {
-            patch,
-            version,
-            champions,
-            items,
-            item_core,
-            item_boots,
-            runes,
-            spells,
-        })
+        Ok(Names { patch, version, champions, items, item_core, item_boots, runes, spells })
     }
 
     #[must_use]
@@ -123,10 +114,7 @@ fn classify_items(file: &ItemsFile) -> (HashMap<i32, String>, HashSet<i32>, Hash
             boots.insert(id);
         }
 
-        let is_special = item
-            .tags
-            .iter()
-            .any(|tag| tag == "Consumable" || tag == "Trinket");
+        let is_special = item.tags.iter().any(|tag| tag == "Consumable" || tag == "Trinket");
 
         let is_core = item.builds_into.is_none()
             && item.gold.purchasable

@@ -45,17 +45,11 @@ impl RateLimiter {
     pub(crate) fn new(limit_per_minute: u32) -> RateLimiter {
         assert!(limit_per_minute >= 1, "rate limit must be positive");
 
-        RateLimiter {
-            clients: Mutex::new(HashMap::new()),
-            limit_per_minute,
-        }
+        RateLimiter { clients: Mutex::new(HashMap::new()), limit_per_minute }
     }
 
     fn admit(&self, ip: IpAddr, now_ms: i64) -> bool {
-        let mut clients = self
-            .clients
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut clients = self.clients.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if !clients.contains_key(&ip) && clients.len() >= RATE_CLIENTS_MAX {
             clients
@@ -66,10 +60,7 @@ impl RateLimiter {
             }
         }
 
-        let window = clients.entry(ip).or_insert(RateWindow {
-            window_start_ms: now_ms,
-            count: 0,
-        });
+        let window = clients.entry(ip).or_insert(RateWindow { window_start_ms: now_ms, count: 0 });
 
         if now_ms.saturating_sub(window.window_start_ms) >= RATE_WINDOW_MS {
             window.window_start_ms = now_ms;
@@ -229,10 +220,7 @@ fn cors_apply(mut response: Response, origin: &str) -> Response {
         headers.insert("access-control-allow-origin", value);
     }
 
-    headers.insert(
-        "access-control-allow-methods",
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
+    headers.insert("access-control-allow-methods", HeaderValue::from_static("GET, POST, OPTIONS"));
 
     headers.insert(
         "access-control-allow-headers",
@@ -311,14 +299,8 @@ mod tests {
     fn client_ip_falls_back_on_garbage_forwarded() {
         let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
-        assert_eq!(
-            client_ip(&request_with_forwarded("not-an-ip"), peer, true),
-            peer
-        );
+        assert_eq!(client_ip(&request_with_forwarded("not-an-ip"), peer, true), peer);
         assert_eq!(client_ip(&request_with_forwarded(""), peer, true), peer);
-        assert_eq!(
-            client_ip(&request_with_forwarded(&"1".repeat(200)), peer, true),
-            peer
-        );
+        assert_eq!(client_ip(&request_with_forwarded(&"1".repeat(200)), peer, true), peer);
     }
 }

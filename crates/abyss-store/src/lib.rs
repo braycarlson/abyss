@@ -5,9 +5,25 @@ mod store;
 
 pub use error::StoreError;
 pub use models::{
-    AccountClaim, ChampionStatistic, CrawlStatistics, IdCount, IdListCount, IdWinCount, MatchMeta,
-    MatchParticipant, MatchPending, MatchRecord, ParticipantRecord, ParticipantTimelineRecord,
-    PlayerChampionStatistic, PlayerMatch, QueueCatalogEntry, RunePageCount, SegmentTotals,
-    SkillOrderCount, SpellPairCount, StylePairCount,
+    AccountClaim,
+    ChampionStatistic,
+    CrawlStatistics,
+    IdCount,
+    IdListCount,
+    IdWinCount,
+    MatchMeta,
+    MatchParticipant,
+    MatchPending,
+    MatchRecord,
+    ParticipantRecord,
+    ParticipantTimelineRecord,
+    PlayerChampionStatistic,
+    PlayerMatch,
+    QueueCatalogEntry,
+    RunePageCount,
+    SegmentTotals,
+    SkillOrderCount,
+    SpellPairCount,
+    StylePairCount,
 };
 pub use store::{AGGREGATE_LAG_MS, PARTICIPANTS_PER_MATCH_MAX, PairFilter, Store};

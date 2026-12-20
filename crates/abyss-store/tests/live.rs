@@ -3,7 +3,12 @@
 // test migrates and mutates it.
 
 use abyss_store::{
-    AGGREGATE_LAG_MS, MatchRecord, PairFilter, ParticipantRecord, ParticipantTimelineRecord, Store,
+    AGGREGATE_LAG_MS,
+    MatchRecord,
+    PairFilter,
+    ParticipantRecord,
+    ParticipantTimelineRecord,
+    Store,
 };
 
 const PATCH: &str = "99.1";
@@ -106,9 +111,7 @@ async fn store_round_trip() {
         return;
     };
 
-    let store = Store::connect_and_migrate(&url)
-        .await
-        .expect("connect and migrate");
+    let store = Store::connect_and_migrate(&url).await.expect("connect and migrate");
 
     seed_and_rebuild(&store).await;
     verify_rollup_reads(&store).await;
@@ -128,10 +131,7 @@ async fn seed_and_rebuild(store: &Store) {
         participant("NA1_9000000001", "NA1_9000000001-b", 103, 200, "TOP", false),
     ];
 
-    store
-        .store_match(&first, &first_participants, PRIORITY)
-        .await
-        .expect("store first match");
+    store.store_match(&first, &first_participants, PRIORITY).await.expect("store first match");
 
     store
         .store_timeline(&[timeline("NA1_9000000001", "puuid-live-a", 266)], base)
@@ -140,10 +140,7 @@ async fn seed_and_rebuild(store: &Store) {
 
     // The player ranks up; the next match must freeze GOLD onto its rows
     // while the first match keeps the empty tier.
-    store
-        .set_account_tier("puuid-live-a", "GOLD", base)
-        .await
-        .expect("set tier");
+    store.set_account_tier("puuid-live-a", "GOLD", base).await.expect("set tier");
 
     let second = match_record("NA1_9000000002", base + 1_000);
 
@@ -152,15 +149,9 @@ async fn seed_and_rebuild(store: &Store) {
         participant("NA1_9000000002", "NA1_9000000001-b", 103, 200, "TOP", true),
     ];
 
-    store
-        .store_match(&second, &second_participants, PRIORITY)
-        .await
-        .expect("store second match");
+    store.store_match(&second, &second_participants, PRIORITY).await.expect("store second match");
 
-    store
-        .rebuild_statistics(now_ms(), Some(PATCH))
-        .await
-        .expect("full rebuild");
+    store.rebuild_statistics(now_ms(), Some(PATCH)).await.expect("full rebuild");
 }
 
 async fn verify_rollup_reads(store: &Store) {
@@ -171,10 +162,7 @@ async fn verify_rollup_reads(store: &Store) {
         .await
         .expect("champion statistics");
 
-    let aatrox = statistics
-        .iter()
-        .find(|stat| stat.champion_id == 266)
-        .expect("aatrox aggregated");
+    let aatrox = statistics.iter().find(|stat| stat.champion_id == 266).expect("aatrox aggregated");
 
     assert_eq!(aatrox.games, 2);
     assert_eq!(aatrox.wins, 1);
@@ -186,17 +174,12 @@ async fn verify_rollup_reads(store: &Store) {
         .await
         .expect("gold champion statistics");
 
-    let gold_aatrox = gold_stats
-        .iter()
-        .find(|stat| stat.champion_id == 266)
-        .expect("gold rows aggregated");
+    let gold_aatrox =
+        gold_stats.iter().find(|stat| stat.champion_id == 266).expect("gold rows aggregated");
 
     assert_eq!(gold_aatrox.games, 1, "only the post-rank match is GOLD");
 
-    let totals = store
-        .segment_totals(PATCH, QUEUE_ID, "", &gold)
-        .await
-        .expect("segment totals");
+    let totals = store.segment_totals(PATCH, QUEUE_ID, "", &gold).await.expect("segment totals");
 
     assert_eq!(totals.matches, 2);
     assert_eq!(totals.participants, 4);
@@ -207,12 +190,7 @@ async fn verify_rollup_reads(store: &Store) {
             PATCH,
             QUEUE_ID,
             266,
-            PairFilter {
-                tiers: &all_tiers,
-                team_position: "TOP",
-                games_min: 1,
-                limit: 10,
-            },
+            PairFilter { tiers: &all_tiers, team_position: "TOP", games_min: 1, limit: 10 },
         )
         .await
         .expect("matchups");
@@ -243,71 +221,47 @@ async fn verify_incremental(store: &Store) {
         participant("NA1_9000000003", "NA1_9000000001-b", 103, 200, "TOP", false),
     ];
 
-    store
-        .store_match(&third, &third_participants, PRIORITY)
-        .await
-        .expect("store third match");
+    store.store_match(&third, &third_participants, PRIORITY).await.expect("store third match");
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let aggregated = store
-        .aggregate_incremental(now_ms())
-        .await
-        .expect("incremental aggregate");
+    let aggregated = store.aggregate_incremental(now_ms()).await.expect("incremental aggregate");
 
-    assert!(
-        aggregated.contains(&PATCH.to_string()),
-        "incremental pass must pick up the new match"
-    );
+    assert!(aggregated.contains(&PATCH.to_string()), "incremental pass must pick up the new match");
 
     let statistics = store
         .champion_statistics(PATCH, QUEUE_ID, "", &all_tiers, None)
         .await
         .expect("champion statistics after incremental");
 
-    let aatrox = statistics
-        .iter()
-        .find(|stat| stat.champion_id == 266)
-        .expect("aatrox still aggregated");
+    let aatrox =
+        statistics.iter().find(|stat| stat.champion_id == 266).expect("aatrox still aggregated");
 
     assert_eq!(aatrox.games, 3, "incremental adds instead of recomputing");
     assert_eq!(aatrox.wins, 2);
 
     // A second incremental pass with nothing new must not double count.
-    let aggregated = store
-        .aggregate_incremental(now_ms())
-        .await
-        .expect("idle incremental aggregate");
+    let aggregated =
+        store.aggregate_incremental(now_ms()).await.expect("idle incremental aggregate");
 
     assert!(aggregated.is_empty(), "no new matches, no work");
 }
 
 async fn verify_player_paths_and_deletion(store: &Store) {
-    let profile = store
-        .player_champion_statistics("puuid-live-a", 10)
-        .await
-        .expect("player champions");
+    let profile =
+        store.player_champion_statistics("puuid-live-a", 10).await.expect("player champions");
 
     assert_eq!(profile.len(), 1);
     assert_eq!(profile[0].games, 3);
 
-    let participants = store
-        .match_participants("NA1_9000000002")
-        .await
-        .expect("match participants");
+    let participants =
+        store.match_participants("NA1_9000000002").await.expect("match participants");
 
     assert_eq!(participants.len(), 2);
-    assert!(
-        participants
-            .iter()
-            .any(|row| row.puuid == "puuid-live-a" && row.tier == "GOLD")
-    );
+    assert!(participants.iter().any(|row| row.puuid == "puuid-live-a" && row.tier == "GOLD"));
 
     // The data-deletion recipe removes every player-scoped row.
-    let deleted = store
-        .delete_player_data("puuid-live-a")
-        .await
-        .expect("delete player data");
+    let deleted = store.delete_player_data("puuid-live-a").await.expect("delete player data");
 
     assert_eq!(deleted, 5, "3 participant + 1 timeline + 1 account row");
 

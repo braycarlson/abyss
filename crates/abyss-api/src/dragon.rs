@@ -173,9 +173,7 @@ async fn cache_read(file: &FilePath, volatile: bool) -> Option<Vec<u8>> {
     if volatile {
         let modified = metadata.modified().ok()?;
 
-        let age = SystemTime::now()
-            .duration_since(modified)
-            .unwrap_or_default();
+        let age = SystemTime::now().duration_since(modified).unwrap_or_default();
 
         if age > VOLATILE_TTL {
             return None;
@@ -186,12 +184,7 @@ async fn cache_read(file: &FilePath, volatile: bool) -> Option<Vec<u8>> {
 }
 
 async fn upstream_fetch(state: &AppState, url: &str) -> Result<Vec<u8>, String> {
-    let response = state
-        .http
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
+    let response = state.http.get(url).send().await.map_err(|error| error.to_string())?;
 
     let status = response.status();
 
@@ -260,37 +253,24 @@ async fn cache_write(state: &AppState, file: &FilePath, bytes: &[u8]) {
         return;
     }
 
-    state
-        .dragon_cache_bytes
-        .fetch_add(written, Ordering::Relaxed);
+    state.dragon_cache_bytes.fetch_add(written, Ordering::Relaxed);
 
     if existing > 0 {
-        state
-            .dragon_cache_bytes
-            .fetch_sub(existing, Ordering::Relaxed);
+        state.dragon_cache_bytes.fetch_sub(existing, Ordering::Relaxed);
     }
 }
 
 fn asset_response(bytes: Vec<u8>, relative: &FilePath, volatile: bool) -> Response {
-    let cache_control = if volatile {
-        CACHE_CONTROL_VOLATILE
-    } else {
-        CACHE_CONTROL_IMMUTABLE
-    };
+    let cache_control = if volatile { CACHE_CONTROL_VOLATILE } else { CACHE_CONTROL_IMMUTABLE };
 
-    let headers = [
-        (header::CONTENT_TYPE, content_type_of(relative)),
-        (header::CACHE_CONTROL, cache_control),
-    ];
+    let headers =
+        [(header::CONTENT_TYPE, content_type_of(relative)), (header::CACHE_CONTROL, cache_control)];
 
     (headers, bytes).into_response()
 }
 
 fn content_type_of(path: &FilePath) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("");
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("");
 
     match extension {
         "json" => "application/json",
@@ -336,14 +316,8 @@ mod tests {
 
     #[test]
     fn content_type_follows_extension() {
-        assert_eq!(
-            content_type_of(&PathBuf::from("a/item.json")),
-            "application/json"
-        );
+        assert_eq!(content_type_of(&PathBuf::from("a/item.json")), "application/json");
         assert_eq!(content_type_of(&PathBuf::from("a/tile.jpg")), "image/jpeg");
-        assert_eq!(
-            content_type_of(&PathBuf::from("csquare/22.png")),
-            "image/png"
-        );
+        assert_eq!(content_type_of(&PathBuf::from("csquare/22.png")), "image/png");
     }
 }
