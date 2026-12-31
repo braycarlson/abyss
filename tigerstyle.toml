@@ -1,0 +1,26 @@
+extend_select = ["TS022", "TS026"]
+
+parameter_exempt_types = [
+    "AppState",
+    "Arc<RiotApi>",
+    "ConnectInfo<SocketAddr>",
+    "Names",
+    "Next",
+    "Option<RiotApi>",
+    "Path<(String, String)>",
+    "Path<String>",
+    "Path<i32>",
+    "Query<BuildQuery>",
+    "Query<ChampionQuery>",
+    "Query<LimitQuery>",
+    "Query<PairQuery>",
+    "Query<RiotIdQuery>",
+    "Query<TierQuery>",
+    "Request",
+    "SocketAddr",
+    "State<AppState>",
+    "Store",
+    "StoreError",
+    "impl Future<Output = ()> + Send + 'static",
+    "rift::Error",
+]

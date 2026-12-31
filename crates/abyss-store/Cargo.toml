@@ -1,0 +1,15 @@
+[package]
+name = "abyss-store"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+serde.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

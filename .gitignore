@@ -1,0 +1,8 @@
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+.tigerstyle_cache/
+dragon-cache/
+target/
